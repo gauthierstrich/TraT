@@ -2,7 +2,7 @@
   "stage": "stage4_training_audit",
   "title": "Training Convergence, Scientific Baseline Benchmark & Placebo Audit",
   "experiment_name": "local_m3_dev",
-  "created_at_utc": "2026-12-24T14:58:38.225930+00:00",
+  "created_at_utc": "2026-12-24T15:07:24.351493+00:00",
   "overall_status": "PASS",
   "summary_counts": {
     "PASS": 3,
@@ -12,71 +12,71 @@
   "metadata": {
     "val_metrics": {
       "n_samples": 705,
-      "spearman_ic": 0.16314,
-      "spearman_ic_pvalue": 1.3e-05,
-      "top_decile_mean_net_log_ret": -3.48122,
-      "bottom_decile_mean_net_log_ret": -2.04103,
-      "decile_spread": -1.44019,
-      "win_roc_auc": 0.71994,
-      "win_brier": 0.19807,
-      "rug_roc_auc": 0.76576,
-      "rug_brier": 0.19548,
-      "anomaly_mean": -0.35212,
-      "anomaly_std": 0.78119,
-      "anomaly_vs_return_spearman": 0.04249,
-      "anomaly_vs_abs_return_spearman": -0.14878,
-      "anomaly_vs_rug_spearman": -0.14117
+      "spearman_ic": 0.20731,
+      "spearman_ic_pvalue": 0.0,
+      "top_decile_mean_net_log_ret": -2.4334,
+      "bottom_decile_mean_net_log_ret": -2.56432,
+      "decile_spread": 0.13093,
+      "win_roc_auc": 0.73265,
+      "win_brier": 0.19185,
+      "rug_roc_auc": 0.78624,
+      "rug_brier": 0.19,
+      "anomaly_mean": -0.04774,
+      "anomaly_std": 0.7819,
+      "anomaly_vs_return_spearman": 0.07612,
+      "anomaly_vs_abs_return_spearman": -0.16858,
+      "anomaly_vs_rug_spearman": -0.18501
     },
     "test_metrics": {
       "n_samples": 497,
-      "spearman_ic": 0.44785,
+      "spearman_ic": 0.47184,
       "spearman_ic_pvalue": 0.0,
-      "top_decile_mean_net_log_ret": -0.60803,
-      "bottom_decile_mean_net_log_ret": -1.7014,
-      "decile_spread": 1.09337,
-      "win_roc_auc": 0.81903,
-      "win_brier": 0.1601,
-      "rug_roc_auc": 0.80744,
-      "rug_brier": 0.1613,
-      "anomaly_mean": -0.22417,
-      "anomaly_std": 3.02059,
-      "anomaly_vs_return_spearman": -0.29234,
-      "anomaly_vs_abs_return_spearman": 0.22465,
-      "anomaly_vs_rug_spearman": 0.1302
+      "top_decile_mean_net_log_ret": -1.11865,
+      "bottom_decile_mean_net_log_ret": -1.68717,
+      "decile_spread": 0.56852,
+      "win_roc_auc": 0.81746,
+      "win_brier": 0.16282,
+      "rug_roc_auc": 0.81572,
+      "rug_brier": 0.15602,
+      "anomaly_mean": 0.17259,
+      "anomaly_std": 4.50513,
+      "anomaly_vs_return_spearman": -0.18637,
+      "anomaly_vs_abs_return_spearman": 0.09565,
+      "anomaly_vs_rug_spearman": -0.006
     }
   },
   "checks": [
     {
       "name": "finite_loss_trajectories",
       "status": "PASS",
-      "message": "Completed 12 epochs on device=mps; best_epoch=9, best_val_loss=0.99115.",
+      "message": "Completed 12 epochs on device=mps; best_epoch=9, best_val_loss=1.07411.",
       "metrics": {
         "device": "mps",
         "epochs_run": 12,
         "best_epoch": 9,
-        "best_val_loss": 0.991145,
-        "initial_train_loss": 1.298015,
-        "final_train_loss": 0.447642
+        "best_val_loss": 1.074115,
+        "initial_train_loss": 1.526477,
+        "final_train_loss": 0.517429
       },
       "critical": true
     },
     {
       "name": "baseline_benchmark_logged",
       "status": "PASS",
-      "message": "Test Spearman IC -> Transformer=+0.4479, Ridge=+0.2444, Momentum=+0.4078.",
+      "message": "Test Spearman IC -> Transformer=+0.4718, Ridge=+0.2455, Momentum=+0.4078.",
       "metrics": {
         "transformer": {
-          "val_spearman_ic": 0.16314,
-          "test_spearman_ic": 0.44785,
-          "test_win_auc": 0.81903,
-          "test_rug_auc": 0.80744,
-          "test_decile_spread": 1.09337,
-          "anomaly_vs_abs_return_ic": 0.22465,
-          "anomaly_vs_rug_ic": 0.1302
+          "val_spearman_ic": 0.20731,
+          "test_spearman_ic": 0.47184,
+          "test_win_auc": 0.81746,
+          "test_rug_auc": 0.81572,
+          "test_decile_spread": 0.56852,
+          "anomaly_vs_abs_return_ic": 0.09565,
+          "anomaly_vs_rug_ic": -0.006
         },
         "ridge_linear": {
-          "val_spearman_ic": 0.21486,
-          "test_spearman_ic": 0.24435
+          "val_spearman_ic": 0.21818,
+          "test_spearman_ic": 0.2455
         },
         "causal_momentum": {
           "val_spearman_ic": 0.0141,
@@ -88,12 +88,12 @@
     {
       "name": "label_permutation_placebo_check",
       "status": "PASS",
-      "message": "Placebo (200 perms): mean_ic=+0.00273 \u00b1 0.04309; observed test_ic=+0.44785 (empirical two-sided p=0.0000).",
+      "message": "Placebo (200 perms): mean_ic=+0.00200 \u00b1 0.04298; observed test_ic=+0.47184 (empirical two-sided p=0.0000).",
       "metrics": {
         "n_permutations": 200,
-        "placebo_mean_ic": 0.00273,
-        "placebo_std_ic": 0.04309,
-        "observed_test_ic": 0.44785,
+        "placebo_mean_ic": 0.002,
+        "placebo_std_ic": 0.04298,
+        "observed_test_ic": 0.47184,
         "empirical_two_sided_pvalue": 0.0
       },
       "critical": true

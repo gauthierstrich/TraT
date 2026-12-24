@@ -1,7 +1,7 @@
 # Audit Report — stage2_causal_alignment: Causal Feature Invariance (Future-Perturbation Proof) & Label Alignment Audit
 
 - **Experiment**: `local_m3_dev`
-- **Timestamp (UTC)**: `2026-12-24T14:58:19.305700+00:00`
+- **Timestamp (UTC)**: `2026-12-24T15:07:04.787828+00:00`
 - **Overall Gate Status**: **PASS**
 - **Checks**: `{'PASS': 5, 'WARN': 0, 'FAIL': 0}`
 

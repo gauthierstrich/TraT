@@ -2,7 +2,7 @@
   "stage": "stage2_causal_alignment",
   "title": "Causal Feature Invariance (Future-Perturbation Proof) & Label Alignment Audit",
   "experiment_name": "local_m3_dev",
-  "created_at_utc": "2026-12-24T14:58:19.305700+00:00",
+  "created_at_utc": "2026-12-24T15:07:04.787828+00:00",
   "overall_status": "PASS",
   "summary_counts": {
     "PASS": 5,

@@ -32,12 +32,14 @@ def test_causal_bars_strict_future_invariance() -> None:
         p_mut = prices.copy()
         v_mut = vols.copy()
         b_mut = is_buy.copy()
+        arb_mut = is_ps.copy()
         p_mut[future] *= 999.0
         v_mut[future] *= 100.0
         b_mut[future] = ~b_mut[future]
+        arb_mut[future] = ~arb_mut[future]
 
         mut, _, _, _ = compute_causal_bars_from_swaps(
-            rel_sec, p_mut, v_mut, b_mut, traders, is_ps,
+            rel_sec, p_mut, v_mut, b_mut, traders, arb_mut,
             grad_init_price=1e-5, num_bars=30, bar_seconds=60,
         )
         np.testing.assert_allclose(orig[: cutoff_bar + 1], mut[: cutoff_bar + 1], atol=0.0, rtol=0.0)

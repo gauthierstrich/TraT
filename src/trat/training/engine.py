@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from trat.config import ExperimentConfig
 from trat.data.dataset import PostMigrationDecisionDataset
@@ -334,15 +335,44 @@ def train_transformer(
             "config": cfg.model_dump(),
         }
 
+    def _fmt_eta(seconds: float) -> str:
+        sec = max(0, int(round(seconds)))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}h{m:02d}m{s:02d}s" if h > 0 else f"{m:02d}m{s:02d}s"
+
+    def _device_memory_str(dev: torch.device) -> str:
+        if dev.type == "cuda" and torch.cuda.is_available():
+            alloc = torch.cuda.memory_allocated(dev) / (1024.0 ** 3)
+            resv = torch.cuda.memory_reserved(dev) / (1024.0 ** 3)
+            return f"{alloc:.2f}/{resv:.2f}GB VRAM"
+        if dev.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "current_allocated_memory"):
+            alloc = torch.mps.current_allocated_memory() / (1024.0 ** 3)
+            return f"{alloc:.2f}GB MPS"
+        return "CPU"
+
     try:
+        t_train_start = time.perf_counter()
+        epochs_completed_this_run = 0
+        total_epochs_to_run = max(0, cfg.training.epochs - start_epoch + 1)
+
         for epoch in range(start_epoch, cfg.training.epochs + 1):
             t_ep = time.perf_counter()
             model.train()
             optimizer.zero_grad(set_to_none=True)
             train_loss_sum = 0.0
             n_batches = 0
+            samples_seen = 0
 
-            for step_i, batch in enumerate(train_loader, start=1):
+            batch_bar = tqdm(
+                train_loader,
+                desc=f"Epoch {epoch:02d}/{cfg.training.epochs:02d}",
+                unit="batch",
+                leave=False,
+                dynamic_ncols=True,
+            )
+
+            for step_i, batch in enumerate(batch_bar, start=1):
                 static_x = batch["static_x"].to(device, non_blocking=pin_mem)
                 bars_x = batch["bars_x"].to(device, non_blocking=pin_mem)
                 valid_mask = batch["valid_mask"].to(device, non_blocking=pin_mem)
@@ -372,10 +402,24 @@ def train_transformer(
 
                 train_loss_sum += comps["loss_total"]
                 n_batches += 1
+                samples_seen += int(static_x.shape[0])
+                ep_dt = max(time.perf_counter() - t_ep, 1e-6)
+                if step_i == 1 or step_i % 5 == 0 or step_i == len(train_loader):
+                    batch_bar.set_postfix(
+                        loss=f"{train_loss_sum / n_batches:.4f}",
+                        sps=f"{samples_seen / ep_dt:.0f}/s",
+                        mem=_device_memory_str(device),
+                    )
+            batch_bar.close()
 
             val_bundle = evaluate_model(model, val_loader, cfg, device)
             val_loss = val_bundle.loss_components["loss_total"]
             elapsed = time.perf_counter() - t_ep
+            epochs_completed_this_run += 1
+            avg_ep_sec = (time.perf_counter() - t_train_start) / epochs_completed_this_run
+            rem_epochs = max(0, cfg.training.epochs - epoch)
+            eta_str = _fmt_eta(rem_epochs * avg_ep_sec)
+            sps = samples_seen / max(elapsed, 1e-6)
 
             epoch_rec = {
                 "epoch": epoch,
@@ -386,6 +430,7 @@ def train_transformer(
                 "val_rug_auc": val_bundle.metrics["rug_roc_auc"],
                 "lr": float(optimizer.param_groups[0]["lr"]),
                 "epoch_seconds": round(elapsed, 2),
+                "samples_per_sec": round(sps, 1),
             }
             history.append(epoch_rec)
 
@@ -397,6 +442,17 @@ def train_transformer(
                 _atomic_torch_save(_build_full_state(epoch), best_ckpt, backup_dir=backup_dir)
             else:
                 patience_counter += 1
+
+            star = "*" if improved else " "
+            print(
+                f"[Epoch {epoch:02d}/{cfg.training.epochs:02d}]{star} "
+                f"train={epoch_rec['train_loss']:.4f} | val={val_loss:.4f} | "
+                f"ic={val_bundle.metrics['spearman_ic']:+.4f} | "
+                f"win_auc={val_bundle.metrics['win_roc_auc']:.3f} | "
+                f"rug_auc={val_bundle.metrics['rug_roc_auc']:.3f} | "
+                f"{sps:.0f} samp/s | {elapsed:.1f}s/ep | ETA={eta_str} | {_device_memory_str(device)}",
+                flush=True,
+            )
 
             if epoch % cfg.training.checkpoint_every_epochs == 0 or epoch == cfg.training.epochs:
                 _atomic_torch_save(_build_full_state(epoch), latest_ckpt, backup_dir=backup_dir)

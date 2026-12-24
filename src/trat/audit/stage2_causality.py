@@ -114,11 +114,11 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         vols = df_s["sol_vol"].to_numpy().astype(np.float64)
         is_buy = df_s["is_buy"].to_numpy().astype(bool)
         tr_codes = df_s["trader"].fill_null("unknown").cast(pl.Categorical).to_physical().to_numpy()
-        is_ps = (df_s["dex"] == "pumpswap").to_numpy().astype(bool)
+        is_arb = df_s["is_arb_bot"].to_numpy().astype(bool)
         init_p = float(tok["grad_init_price"])
 
         orig_bars, _, _, _ = compute_causal_bars_from_swaps(
-            rel_sec, prices, vols, is_buy, tr_codes, is_ps,
+            rel_sec, prices, vols, is_buy, tr_codes, is_arb,
             grad_init_price=init_p,
             num_bars=cfg.data.max_obs_bars,
             bar_seconds=cfg.data.bar_seconds,
@@ -134,12 +134,14 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
             p_mut = prices.copy()
             v_mut = vols.copy()
             b_mut = is_buy.copy()
+            arb_mut = is_arb.copy()
             p_mut[future_mask] *= 1000.0
             v_mut[future_mask] *= 500.0
             b_mut[future_mask] = ~b_mut[future_mask]
+            arb_mut[future_mask] = ~arb_mut[future_mask]
 
             mut_bars, _, _, _ = compute_causal_bars_from_swaps(
-                rel_sec, p_mut, v_mut, b_mut, tr_codes, is_ps,
+                rel_sec, p_mut, v_mut, b_mut, tr_codes, arb_mut,
                 grad_init_price=init_p,
                 num_bars=cfg.data.max_obs_bars,
                 bar_seconds=cfg.data.bar_seconds,

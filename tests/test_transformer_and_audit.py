@@ -7,18 +7,19 @@ import torch
 
 from trat.audit.core import AuditGateError, AuditReport
 from trat.config import ModelConfig
+from trat.data.features import NUM_BAR_FEATURES, NUM_STATIC_FEATURES
 from trat.models.transformer import PostMigAnomalyTransformer
 
 
 def test_transformer_exact_causal_masking() -> None:
     torch.manual_seed(0)
     cfg = ModelConfig(d_model=64, n_heads=4, n_layers=2, d_ff=128, dropout=0.0)
-    model = PostMigAnomalyTransformer(static_dim=14, bar_dim=20, cfg=cfg)
+    model = PostMigAnomalyTransformer(static_dim=NUM_STATIC_FEATURES, bar_dim=NUM_BAR_FEATURES, cfg=cfg)
     model.eval()
 
     bsz, seq_t = 4, 16
-    static_x = torch.randn(bsz, 14)
-    bars_x = torch.randn(bsz, seq_t, 20)
+    static_x = torch.randn(bsz, NUM_STATIC_FEATURES)
+    bars_x = torch.randn(bsz, seq_t, NUM_BAR_FEATURES)
     full_valid = torch.ones(bsz, seq_t, dtype=torch.bool)
     dec_bar = torch.tensor([3, 6, 9, 12], dtype=torch.long)
 

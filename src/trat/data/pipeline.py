@@ -1,10 +1,13 @@
-"""Streaming, chunked low-RAM Polars ETL pipeline for post-migration Pump.fun v2 tokens."""
+"""Streaming, chunked low-RAM Polars ETL pipeline with live ETA, throughput & RAM telemetry."""
 
 from __future__ import annotations
 
 import gc
 import json
 import math
+import resource
+import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +16,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import pyarrow.parquet as pq
+from tqdm.auto import tqdm
 
 from trat.config import ExperimentConfig
 from trat.data.features import (
@@ -29,9 +33,27 @@ from trat.data.schemas import (
     scan_create_shard,
     scan_post_migration_swaps_shard,
     scan_trade_shard,
+    scan_txmeta_shard,
 )
 from trat.data.splits import SplitBoundaries, assign_chronological_splits_with_embargo
 from trat.provenance import ProvenanceReceipt, discover_table_shards, verify_dataset_provenance
+
+
+def _current_peak_rss_gb() -> float:
+    """Return process peak resident memory in GB (macOS returns bytes, Linux returns KB)."""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return rss / (1024.0 ** 3)
+    return rss / (1024.0 ** 2)
+
+
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    return f"{m:02d}m{s:02d}s"
 
 
 @dataclass
@@ -177,15 +199,17 @@ def build_post_migration_dataset(
     cfg: ExperimentConfig,
     project_root: Path | None = None,
     receipt: ProvenanceReceipt | None = None,
-    chunk_size_tokens: int = 2000,
+    chunk_size_tokens: int = 1500,
 ) -> BuiltDatasetArtifacts:
-    """Build leakage-free post-migration tensors & labels using chunked low-RAM streaming (< 2.5 GB RAM)."""
+    """Build leakage-free post-migration tensors & labels using chunked low-RAM streaming."""
+    t_etl_start = time.perf_counter()
     receipt = receipt or verify_dataset_provenance(cfg.provenance, project_root=project_root)
 
     swap_shards_all = discover_table_shards("swap", receipt)
     grad_shards_all = discover_table_shards("graduate", receipt)
     create_shards_all = discover_table_shards("create", receipt)
     trade_shards_all = discover_table_shards("trade", receipt)
+    txmeta_shards_all = discover_table_shards("txmeta", receipt)
 
     start_i = cfg.data.shard_slice_start
     end_i = cfg.data.shard_slice_end
@@ -193,9 +217,14 @@ def build_post_migration_dataset(
     if not swap_shards:
         raise ValueError(f"Empty swap shard slice [{start_i}:{end_i}]")
 
+    print(
+        f"[ETL] Indexing Parquet footers across {len(swap_shards)} swap, "
+        f"{len(trade_shards_all)} trade, {len(txmeta_shards_all)} txmeta shards..."
+    )
     swap_bounds = [(p, *_shard_time_bounds(p)) for p in swap_shards]
     create_bounds = [(p, *_shard_time_bounds(p)) for p in create_shards_all]
     trade_bounds = [(p, *_shard_time_bounds(p)) for p in trade_shards_all]
+    txmeta_bounds = [(p, *_shard_time_bounds(p)) for p in txmeta_shards_all]
 
     swap_t_min = min(b[1] for b in swap_bounds)
     swap_t_max = max(b[2] for b in swap_bounds)
@@ -250,8 +279,23 @@ def build_post_migration_dataset(
     audit_target_count = max(cfg.audit.causality_sample_tokens * 2, 40)
     audit_collected_mints = 0
 
-    # 3. Process tokens in chronological chunks to keep peak RAM < 2.5 GB even on 66k tokens!
     n_chunks = math.ceil(num_tokens / chunk_size_tokens)
+    total_bytes_scanned = 0
+    total_swaps_processed = 0
+    tokens_done = 0
+
+    print(
+        f"[ETL] Starting low-RAM chunked build: {num_tokens:,} tokens in {n_chunks} chunk(s) "
+        f"| features: static={NUM_STATIC_FEATURES}, bar={NUM_BAR_FEATURES}"
+    )
+
+    pbar = tqdm(
+        total=num_tokens,
+        desc="ETL Pumpfun_v2 -> Tensors",
+        unit="tok",
+        dynamic_ncols=True,
+    )
+
     for chunk_i in range(n_chunks):
         c_start = chunk_i * chunk_size_tokens
         c_end = min(num_tokens, c_start + chunk_size_tokens)
@@ -265,6 +309,7 @@ def build_post_migration_dataset(
         for p, c_min, c_max in create_bounds:
             if c_min > c_last_t or c_max < c_first_t - timedelta(hours=72):
                 continue
+            total_bytes_scanned += p.stat().st_size
             part = scan_create_shard(p, chunk_mints)
             if part.height > 0:
                 create_frames.append(part)
@@ -283,22 +328,32 @@ def build_post_migration_dataset(
                     "create_slot": pl.Int64,
                     "creator": pl.String,
                     "is_mayhem_mode": pl.Boolean,
+                    "is_token_2022": pl.Boolean,
+                    "creator_neq_signer": pl.Boolean,
                     "token_total_supply": pl.Int64,
                 }
             )
 
-        # 3b. Pre-migration bonding-curve trades strictly <= (grad_block_time, grad_slot)
+        # 3b. Pre-migration bonding-curve trades strictly <= (grad_block_time, grad_slot) + txmeta MEV/Jito
         grad_cut = chunk_grad.select(
-            ["mint", pl.col("block_time").alias("grad_block_time"), pl.col("slot").alias("grad_slot")]
-        )
+            [
+                "mint",
+                pl.col("block_time").alias("grad_block_time"),
+                pl.col("slot").alias("grad_slot"),
+                pl.col("signature").alias("grad_signature"),
+            ]
+        ).join(create_df.select(["mint", "create_block_time"]), on="mint", how="left")
+
         trade_frames: list[pl.DataFrame] = []
         for p, tr_min, tr_max in trade_bounds:
             if tr_min > c_last_t or tr_max < c_first_t - timedelta(hours=48):
                 continue
+            total_bytes_scanned += p.stat().st_size
             part = scan_trade_shard(p, chunk_mints)
             if part.height > 0:
                 trade_frames.append(part)
 
+        # Fetch txmeta strictly for pre-migration trade + graduation signatures in this chunk
         if trade_frames:
             trades_chunk = (
                 pl.concat(trade_frames, how="vertical")
@@ -310,24 +365,78 @@ def build_post_migration_dataset(
                 )
                 .with_columns((pl.col("sol_amount").cast(pl.Float64) / LAMPORTS_PER_SOL).alias("sol_f"))
             )
-            per_trader = trades_chunk.group_by(["mint", "trade_user"]).agg(pl.col("sol_f").sum().alias("u_vol"))
+            tr_sigs = trades_chunk["signature"].unique().to_list()
+        else:
+            trades_chunk = None
+            tr_sigs = []
+
+        grad_sigs = chunk_grad["signature"].unique().to_list()
+        needed_tx_sigs = list(set(tr_sigs) | set(grad_sigs))
+
+        txm_frames: list[pl.DataFrame] = []
+        if needed_tx_sigs:
+            for p, tm_min, tm_max in txmeta_bounds:
+                if tm_min > c_last_t + timedelta(minutes=5) or tm_max < c_first_t - timedelta(hours=48):
+                    continue
+                total_bytes_scanned += p.stat().st_size
+                part = scan_txmeta_shard(p, needed_tx_sigs)
+                if part.height > 0:
+                    txm_frames.append(part)
+
+        if txm_frames:
+            txm_df = pl.concat(txm_frames, how="vertical").unique(subset=["signature"], keep="first")
+        else:
+            txm_df = pl.DataFrame(
+                schema={
+                    "signature": pl.String,
+                    "priority_fee": pl.Int64,
+                    "tip_amount": pl.Int64,
+                    "ix_count": pl.Int64,
+                    "iix_count": pl.Int64,
+                }
+            )
+        del txm_frames
+
+        # Graduation txmeta (priority fee on the graduation transaction itself)
+        grad_txm = (
+            chunk_grad.select(["mint", "signature"])
+            .join(txm_df.select(["signature", pl.col("priority_fee").alias("grad_prio_fee")]), on="signature", how="left")
+            .select(["mint", pl.col("grad_prio_fee").fill_null(0)])
+        )
+
+        if trades_chunk is not None and trades_chunk.height > 0:
+            trades_enriched = trades_chunk.join(txm_df, on="signature", how="left").with_columns(
+                pl.col("priority_fee").fill_null(0).cast(pl.Float64),
+                pl.col("tip_amount").fill_null(0).cast(pl.Float64),
+                pl.col("iix_count").fill_null(0).cast(pl.Float64),
+                (
+                    pl.col("create_block_time").is_not_null()
+                    & ((pl.col("block_time") - pl.col("create_block_time")).dt.total_seconds() <= 30)
+                ).alias("in_first_30s"),
+            )
+            per_trader = trades_enriched.group_by(["mint", "trade_user"]).agg(pl.col("sol_f").sum().alias("u_vol"))
             top_trader = per_trader.group_by("mint").agg(pl.col("u_vol").max().alias("pre_top_trader_sol"))
             pre_agg = (
-                trades_chunk.group_by("mint")
+                trades_enriched.group_by("mint")
                 .agg(
                     pl.len().alias("pre_trade_count"),
                     pl.col("sol_f").sum().alias("pre_sol_volume"),
                     pl.col("sol_f").filter(pl.col("is_buy")).sum().fill_null(0.0).alias("pre_buy_sol"),
+                    pl.col("sol_f").filter(pl.col("in_first_30s")).sum().fill_null(0.0).alias("pre_first_30s_sol"),
                     pl.col("trade_user").n_unique().alias("pre_unique_traders"),
                     pl.col("sol_f")
                     .filter((~pl.col("is_buy")) & (pl.col("trade_user") == pl.col("creator")))
                     .sum()
                     .fill_null(0.0)
                     .alias("pre_creator_sell_sol"),
+                    (pl.col("tip_amount") > 0).mean().fill_null(0.0).alias("pre_jito_tip_rate"),
+                    (pl.col("tip_amount").sum() / LAMPORTS_PER_SOL).fill_null(0.0).alias("pre_total_tip_sol"),
+                    pl.col("priority_fee").mean().fill_null(0.0).alias("pre_mean_prio_fee"),
+                    pl.col("iix_count").mean().fill_null(0.0).alias("pre_mean_iix_count"),
                 )
                 .join(top_trader, on="mint", how="left")
             )
-            del trades_chunk, per_trader, top_trader
+            del trades_enriched, per_trader, top_trader
         else:
             pre_agg = pl.DataFrame(
                 schema={
@@ -335,12 +444,17 @@ def build_post_migration_dataset(
                     "pre_trade_count": pl.UInt32,
                     "pre_sol_volume": pl.Float64,
                     "pre_buy_sol": pl.Float64,
+                    "pre_first_30s_sol": pl.Float64,
                     "pre_unique_traders": pl.UInt32,
                     "pre_creator_sell_sol": pl.Float64,
+                    "pre_jito_tip_rate": pl.Float64,
+                    "pre_total_tip_sol": pl.Float64,
+                    "pre_mean_prio_fee": pl.Float64,
+                    "pre_mean_iix_count": pl.Float64,
                     "pre_top_trader_sol": pl.Float64,
                 }
             )
-        del trade_frames, create_frames
+        del trade_frames, create_frames, trades_chunk, txm_df
 
         # 3c. Post-migration canonical PumpSwap swaps strictly > (grad_block_time, grad_slot)
         chunk_bounds = chunk_grad.select(
@@ -356,6 +470,7 @@ def build_post_migration_dataset(
         for p, s_min, s_max in swap_bounds:
             if s_max < c_first_t or s_min > c_last_t + timedelta(seconds=total_needed_sec):
                 continue
+            total_bytes_scanned += p.stat().st_size
             part = scan_post_migration_swaps_shard(p, chunk_bounds)
             if part.height > 0:
                 swap_frames.append(part)
@@ -366,6 +481,7 @@ def build_post_migration_dataset(
                 .unique(subset=["signature", "pool", "mint", "is_buy", "sol_vol", "token_vol"])
                 .sort(["mint", "block_time", "slot", "signature"])
             )
+            total_swaps_processed += swaps_chunk.height
             swaps_by_mint: dict[str, pl.DataFrame] = {
                 k[0]: df for k, df in swaps_chunk.partition_by("mint", as_dict=True).items()
             }
@@ -377,6 +493,7 @@ def build_post_migration_dataset(
         meta_chunk = (
             chunk_grad.join(create_df, on="mint", how="left")
             .join(pre_agg, on="mint", how="left")
+            .join(grad_txm, on="mint", how="left")
             .sort(["block_time", "slot", "mint"])
         )
 
@@ -396,13 +513,21 @@ def build_post_migration_dataset(
             has_create = 1.0 if create_bt is not None else 0.0
             time_to_grad = max(0.0, (grad_bt - create_bt).total_seconds()) if create_bt is not None else 0.0
             is_mayhem = 1.0 if row.get("is_mayhem_mode") else 0.0
+            is_tok2022 = 1.0 if row.get("is_token_2022") else 0.0
+            creator_neq = 1.0 if row.get("creator_neq_signer") else 0.0
 
             pre_n = float(row.get("pre_trade_count") or 0.0)
             pre_vol = float(row.get("pre_sol_volume") or 0.0)
             pre_buy = float(row.get("pre_buy_sol") or 0.0)
+            pre_30s = float(row.get("pre_first_30s_sol") or 0.0)
             pre_uniq = float(row.get("pre_unique_traders") or 0.0)
             pre_top = float(row.get("pre_top_trader_sol") or 0.0)
             pre_cr_sell = float(row.get("pre_creator_sell_sol") or 0.0)
+            pre_tip_rate = float(row.get("pre_jito_tip_rate") or 0.0)
+            pre_tip_sol = float(row.get("pre_total_tip_sol") or 0.0)
+            pre_prio = float(row.get("pre_mean_prio_fee") or 0.0)
+            grad_prio = float(row.get("grad_prio_fee") or 0.0)
+            pre_iix = float(row.get("pre_mean_iix_count") or 0.0)
 
             hour_angle = 2.0 * math.pi * (grad_bt.hour + grad_bt.minute / 60.0) / 24.0
 
@@ -422,6 +547,14 @@ def build_post_migration_dataset(
                     pre_cr_sell / (1.0 + pre_vol),
                     math.sin(hour_angle),
                     math.cos(hour_angle),
+                    is_tok2022,
+                    creator_neq,
+                    pre_30s / (pre_vol + 1e-6),
+                    pre_tip_rate,
+                    math.log1p(max(pre_tip_sol, 0.0)),
+                    math.log1p(max(pre_prio, 0.0)),
+                    math.log1p(max(grad_prio, 0.0)),
+                    math.log1p(max(pre_iix, 0.0)),
                 ],
                 dtype=np.float32,
             )
@@ -435,7 +568,7 @@ def build_post_migration_dataset(
                 vols = tok_swaps["sol_vol"].to_numpy().astype(np.float64)
                 is_buy_arr = tok_swaps["is_buy"].to_numpy().astype(bool)
                 trader_codes = tok_swaps["trader"].fill_null("unknown").cast(pl.Categorical).to_physical().to_numpy()
-                is_ps = (tok_swaps["dex"] == "pumpswap").to_numpy().astype(bool)
+                is_arb_arr = tok_swaps["is_arb_bot"].to_numpy().astype(bool)
                 n_post_swaps = int(tok_swaps.height)
 
                 if audit_collected_mints < audit_target_count and n_post_swaps >= 25:
@@ -447,7 +580,7 @@ def build_post_migration_dataset(
                 vols = np.empty(0, dtype=np.float64)
                 is_buy_arr = np.empty(0, dtype=bool)
                 trader_codes = np.empty(0, dtype=np.int64)
-                is_ps = np.empty(0, dtype=bool)
+                is_arb_arr = np.empty(0, dtype=bool)
                 n_post_swaps = 0
 
             bar_mat, close_p, bar_vols, cum_sw = compute_causal_bars_from_swaps(
@@ -456,7 +589,7 @@ def build_post_migration_dataset(
                 sol_vols=vols,
                 is_buy=is_buy_arr,
                 trader_ids=trader_codes,
-                is_pumpswap=is_ps,
+                is_arb_bot=is_arb_arr,
                 grad_init_price=init_price,
                 num_bars=num_bars,
                 bar_seconds=cfg.data.bar_seconds,
@@ -506,10 +639,35 @@ def build_post_migration_dataset(
                 d["split"] = split_name
                 decision_rows.append(d)
 
-        del swaps_by_mint, meta_chunk, create_df, pre_agg
+        chunk_len = c_end - c_start
+        tokens_done += chunk_len
+        elapsed = max(time.perf_counter() - t_etl_start, 1e-6)
+        tok_per_s = tokens_done / elapsed
+        mb_per_s = (total_bytes_scanned / 1e6) / elapsed
+        eta_sec = (num_tokens - tokens_done) / max(tok_per_s, 1e-6)
+        rss_gb = _current_peak_rss_gb()
+
+        pbar.update(chunk_len)
+        pbar.set_postfix(
+            chunk=f"{chunk_i + 1}/{n_chunks}",
+            io=f"{mb_per_s:.0f}MB/s",
+            swaps=f"{total_swaps_processed/1e6:.2f}M",
+            ram_peak=f"{rss_gb:.2f}GB",
+            eta=_fmt_duration(eta_sec),
+        )
+
+        del swaps_by_mint, meta_chunk, create_df, pre_agg, grad_txm
         gc.collect()
-        if n_chunks > 1:
-            print(f"[ETL] Chunk {chunk_i + 1}/{n_chunks} complete ({c_end:,}/{num_tokens:,} tokens)")
+
+    pbar.close()
+    total_elapsed = time.perf_counter() - t_etl_start
+    print(
+        f"[ETL] Completed {num_tokens:,} tokens ({len(decision_rows):,} decisions, "
+        f"{total_swaps_processed:,} canonical swaps) in {_fmt_duration(total_elapsed)} "
+        f"| throughput={num_tokens / max(total_elapsed, 1e-6):.1f} tok/s, "
+        f"I/O={(total_bytes_scanned / 1e6) / max(total_elapsed, 1e-6):.1f} MB/s, "
+        f"peak_RAM={_current_peak_rss_gb():.2f} GB"
+    )
 
     # 4. Fit RobustFeatureScaler EXCLUSIVELY on TRAIN tokens (zero val/test leakage!)
     train_mask = split_labels == "train"
@@ -564,6 +722,8 @@ def build_post_migration_dataset(
         "split_token_counts": split_token_counts,
         "total_decisions": decisions_df.height,
         "split_decision_counts": split_decision_counts,
+        "etl_seconds": round(total_elapsed, 2),
+        "etl_peak_ram_gb": round(_current_peak_rss_gb(), 3),
         "split_boundaries_utc": {
             "train_end": split_bounds.train_end.isoformat(),
             "val_start": split_bounds.val_start.isoformat(),

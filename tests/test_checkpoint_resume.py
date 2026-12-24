@@ -10,14 +10,15 @@ import polars as pl
 
 from trat.config import ExperimentConfig, ModelConfig, TrainingConfig
 from trat.data.dataset import PostMigrationDecisionDataset
+from trat.data.features import NUM_BAR_FEATURES, NUM_STATIC_FEATURES
 from trat.models.transformer import PostMigAnomalyTransformer
 from trat.training.engine import train_transformer
 
 
 def _make_tiny_dataset(n: int = 24) -> PostMigrationDecisionDataset:
     rng = np.random.default_rng(123)
-    static = rng.normal(size=(n, 14)).astype(np.float32)
-    bars = rng.normal(size=(n, 10, 20)).astype(np.float32)
+    static = rng.normal(size=(n, NUM_STATIC_FEATURES)).astype(np.float32)
+    bars = rng.normal(size=(n, 10, NUM_BAR_FEATURES)).astype(np.float32)
     t0 = datetime(2026, 8, 10, 0, 0, tzinfo=timezone.utc)
     df = pl.DataFrame(
         {
@@ -57,7 +58,7 @@ def test_atomic_checkpoint_and_resume_across_sessions(tmp_path: Path) -> None:
             resume_from="auto",
         ),
     )
-    m1 = PostMigAnomalyTransformer(14, 20, cfg1.model)
+    m1 = PostMigAnomalyTransformer(NUM_STATIC_FEATURES, NUM_BAR_FEATURES, cfg1.model)
     res1 = train_transformer(m1, train_ds, val_ds, test_ds, cfg1)
     assert res1.resumed_from_epoch == 0
     assert len(res1.history) == 2
@@ -74,7 +75,7 @@ def test_atomic_checkpoint_and_resume_across_sessions(tmp_path: Path) -> None:
     # Session 2: run up to 4 epochs -> MUST auto-resume from Drive backup at epoch 2 and finish epoch 4!
     cfg2 = cfg1.model_copy(deep=True)
     cfg2.training.epochs = 4
-    m2 = PostMigAnomalyTransformer(14, 20, cfg2.model)
+    m2 = PostMigAnomalyTransformer(NUM_STATIC_FEATURES, NUM_BAR_FEATURES, cfg2.model)
     res2 = train_transformer(m2, train_ds, val_ds, test_ds, cfg2)
     assert res2.resumed_from_epoch == 2
     assert len(res2.history) == 4

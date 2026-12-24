@@ -8,6 +8,7 @@ import numpy as np
 from sklearn.linear_model import LogisticRegression, Ridge
 
 from trat.data.dataset import PostMigrationDecisionDataset
+from trat.data.features import BAR_FEATURE_NAMES
 
 
 @dataclass
@@ -52,7 +53,7 @@ def fit_and_predict_baselines(
     ridge = Ridge(alpha=10.0)
     ridge.fit(X_tr, y_ret_tr)
     if np.unique(y_rug_tr).size > 1:
-        logit_rug = LogisticRegression(max_iter=500)
+        logit_rug = LogisticRegression(max_iter=2000)
         logit_rug.fit(X_tr, y_rug_tr)
         va_rug = logit_rug.predict_proba(X_va)[:, 1]
         te_rug = logit_rug.predict_proba(X_te)[:, 1]
@@ -69,11 +70,12 @@ def fit_and_predict_baselines(
         test_pred_rug_prob=te_rug.astype(np.float32),
     )
 
-    # 2. Pure causal post-migration momentum baseline (last bar cumulative price vs grad + OFI)
-    # bar_features[2] = log_price_vs_grad, bar_features[17] = cum_ofi
+    # 2. Pure causal post-migration momentum baseline (last bar cumulative price vs grad + cum_ofi)
     s_dim = train_ds.static.shape[1]
-    va_mom = 0.5 * X_va[:, s_dim + 2] + 0.5 * X_va[:, s_dim + 17]
-    te_mom = 0.5 * X_te[:, s_dim + 2] + 0.5 * X_te[:, s_dim + 17]
+    idx_p = BAR_FEATURE_NAMES.index("log_price_vs_grad")
+    idx_ofi = BAR_FEATURE_NAMES.index("cum_ofi")
+    va_mom = 0.5 * X_va[:, s_dim + idx_p] + 0.5 * X_va[:, s_dim + idx_ofi]
+    te_mom = 0.5 * X_te[:, s_dim + idx_p] + 0.5 * X_te[:, s_dim + idx_ofi]
     mom_preds = BaselinePredictions(
         name="causal_momentum",
         val_pred_return=va_mom.astype(np.float32),

@@ -7,6 +7,7 @@ from pathlib import Path
 import polars as pl
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 LAMPORTS_PER_SOL = 1_000_000_000.0
 DEFAULT_TOKEN_DECIMALS = 6
 
@@ -29,6 +30,8 @@ CREATE_COLUMNS = [
     "slot",
     "mint",
     "creator",
+    "tx_signer",
+    "token_program",
     "is_mayhem_mode",
     "token_total_supply",
 ]
@@ -45,6 +48,14 @@ TRADE_COLUMNS = [
     "token_amount",
 ]
 
+TXMETA_COLUMNS = [
+    "signature",
+    "priority_fee",
+    "tip_amount",
+    "ix_count",
+    "iix_count",
+]
+
 SWAP_COLUMNS = [
     "block_time",
     "slot",
@@ -58,6 +69,8 @@ SWAP_COLUMNS = [
     "output_amount",
     "input_decimals",
     "output_decimals",
+    "net_sol",
+    "is_atomic",
 ]
 
 
@@ -77,7 +90,6 @@ def read_graduate_shards(shards: list[Path]) -> pl.DataFrame:
         frames.append(df)
 
     combined = pl.concat(frames, how="vertical")
-    # Deduplicate by mint keeping earliest canonical graduation (slot, block_time, signature)
     deduped = (
         combined.sort(["slot", "block_time", "signature"])
         .unique(subset=["mint"], keep="first", maintain_order=True)
@@ -97,6 +109,20 @@ def scan_create_shard(path: Path, target_mints: list[str]) -> pl.DataFrame:
             pl.col("slot").cast(pl.Int64),
             pl.col("is_mayhem_mode").cast(pl.Boolean).fill_null(False),
             pl.col("token_total_supply").cast(pl.Int64),
+            (pl.col("token_program") == TOKEN_2022_PROGRAM).fill_null(False).alias("is_token_2022"),
+            (pl.col("creator") != pl.col("tx_signer")).fill_null(False).alias("creator_neq_signer"),
+        )
+        .select(
+            [
+                "block_time",
+                "slot",
+                "mint",
+                "creator",
+                "is_mayhem_mode",
+                "is_token_2022",
+                "creator_neq_signer",
+                "token_total_supply",
+            ]
         )
         .collect()
     )
@@ -119,6 +145,32 @@ def scan_trade_shard(path: Path, target_mints: list[str]) -> pl.DataFrame:
     )
 
 
+def scan_txmeta_shard(path: Path, target_signatures: list[str]) -> pl.DataFrame:
+    """Stream-filter a txmeta shard for pre-migration trade & graduation signatures."""
+    if not target_signatures:
+        return pl.DataFrame(
+            schema={
+                "signature": pl.String,
+                "priority_fee": pl.Int64,
+                "tip_amount": pl.Int64,
+                "ix_count": pl.Int64,
+                "iix_count": pl.Int64,
+            }
+        )
+    return (
+        pl.scan_parquet(path)
+        .select(TXMETA_COLUMNS)
+        .filter(pl.col("signature").is_in(target_signatures))
+        .with_columns(
+            pl.col("priority_fee").cast(pl.Int64).fill_null(0),
+            pl.col("tip_amount").cast(pl.Int64).fill_null(0),
+            pl.col("ix_count").cast(pl.Int64).fill_null(0),
+            pl.col("iix_count").cast(pl.Int64).fill_null(0),
+        )
+        .collect()
+    )
+
+
 def scan_post_migration_swaps_shard(
     path: Path,
     grad_bounds: pl.DataFrame,
@@ -126,12 +178,12 @@ def scan_post_migration_swaps_shard(
     """Stream-filter a swap shard strictly to canonical post-migration PumpSwap AMM swaps.
 
     Enforces:
-      - dex == 'pumpswap' AND pool == grad_pool (canonical graduated AMM pool;
-        eliminates corrupted indexer amounts observed on secondary raydium_amm_v4/meteora_damm pools)
+      - dex == 'pumpswap' AND pool == grad_pool (canonical graduated AMM pool, 98.9% of
+        post-migration swaps; eliminates broken secondary-DEX indexer records)
       - WSOL-paired swap involving the graduated mint
       - strict post-migration causal boundary:
             swap.block_time > grad_block_time AND swap.slot > grad_slot
-      - bounded to [grad_block_time, max_needed_time] for memory efficiency.
+      - preserves `net_sol` & `is_atomic` to distinguish organic order flow from atomic MEV/arb bots.
     """
     mints = grad_bounds["mint"].to_list()
     pools = grad_bounds["grad_pool"].to_list()
@@ -155,6 +207,8 @@ def scan_post_migration_swaps_shard(
             pl.col("output_amount").cast(pl.Float64),
             pl.col("input_decimals").cast(pl.Int64).fill_null(9),
             pl.col("output_decimals").cast(pl.Int64).fill_null(6),
+            pl.col("net_sol").cast(pl.Float64),
+            pl.col("is_atomic").cast(pl.Boolean).fill_null(False),
             pl.when(pl.col("input_mint") == WSOL_MINT)
             .then(pl.col("output_mint"))
             .otherwise(pl.col("input_mint"))
@@ -179,7 +233,17 @@ def scan_post_migration_swaps_shard(
             .alias("token_vol"),
         )
         .filter((pl.col("sol_vol") > 1e-6) & (pl.col("token_vol") > 1e-6))
-        .with_columns((pl.col("sol_vol") / pl.col("token_vol")).alias("price_sol"))
+        .with_columns(
+            (pl.col("sol_vol") / pl.col("token_vol")).alias("price_sol"),
+            # Atomic / MEV arbitrage bot detector: router tx where wallet net SOL delta is ~0 despite swap volume
+            (
+                pl.col("is_atomic")
+                | (
+                    pl.col("net_sol").is_not_null()
+                    & (pl.col("net_sol").abs() < 0.05 * pl.col("sol_vol"))
+                )
+            ).alias("is_arb_bot"),
+        )
         .filter(pl.col("price_sol").is_finite() & (pl.col("price_sol") > 0.0))
         .select(
             [
@@ -194,6 +258,7 @@ def scan_post_migration_swaps_shard(
                 "sol_vol",
                 "token_vol",
                 "price_sol",
+                "is_arb_bot",
             ]
         )
     )

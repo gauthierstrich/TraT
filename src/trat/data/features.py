@@ -1,4 +1,4 @@
-"""Strictly causal feature extraction for pre-migration context and post-migration bars."""
+"""Strictly causal feature extraction for pre-migration context (22 features) and post-migration bars (24 features)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,15 @@ STATIC_FEATURE_NAMES: tuple[str, ...] = (
     "pre_creator_sell_ratio",
     "hour_sin",
     "hour_cos",
+    # Enriched on-chain pre-migration & txmeta MEV/Jito signals (strictly <= t_grad)
+    "is_token_2022",
+    "creator_neq_signer",
+    "pre_first_30s_vol_share",
+    "pre_jito_tip_rate",
+    "log_pre_total_tip_sol",
+    "log_pre_mean_prio_fee_lamports",
+    "log_grad_prio_fee_lamports",
+    "log_pre_mean_iix_count",
 )
 
 BAR_FEATURE_NAMES: tuple[str, ...] = (
@@ -43,7 +52,13 @@ BAR_FEATURE_NAMES: tuple[str, ...] = (
     "whale_vol_share",
     "top_trader_share",
     "avg_trade_size_log",
-    "pumpswap_vol_share",
+    # Enriched canonical PumpSwap microstructure & organic-vs-MEV anomaly signals
+    "arb_bot_vol_share",
+    "log_organic_vol_sol",
+    "organic_ofi",
+    "buy_sell_size_log_ratio",
+    "repeat_trader_ratio",
+    "intra_bar_realized_vol",
     "log_cum_vol_sol",
     "cum_ofi",
     "drawdown_from_peak",
@@ -60,7 +75,7 @@ def compute_causal_bars_from_swaps(
     sol_vols: np.ndarray,
     is_buy: np.ndarray,
     trader_ids: np.ndarray,
-    is_pumpswap: np.ndarray,
+    is_arb_bot: np.ndarray,
     grad_init_price: float,
     num_bars: int,
     bar_seconds: int,
@@ -69,19 +84,12 @@ def compute_causal_bars_from_swaps(
 
     Bar b covers strictly (b * bar_seconds, (b + 1) * bar_seconds].
     No swap with rel_time > (b + 1) * bar_seconds is ever read when computing bar b.
-
-    Returns:
-        bar_features: float32 array [num_bars, NUM_BAR_FEATURES]
-        bar_close_prices: float64 array [num_bars]
-        bar_sol_volumes: float64 array [num_bars]
-        cum_swaps: int64 array [num_bars]
     """
     feats = np.zeros((num_bars, NUM_BAR_FEATURES), dtype=np.float32)
     close_prices = np.full(num_bars, grad_init_price, dtype=np.float64)
     bar_sol_vols = np.zeros(num_bars, dtype=np.float64)
     cum_swaps_arr = np.zeros(num_bars, dtype=np.int64)
 
-    # Filter strictly positive post-migration swaps within [0, num_bars * bar_seconds]
     max_t = float(num_bars * bar_seconds)
     valid = (rel_times_sec > 0.0) & (rel_times_sec <= max_t)
     t_arr = rel_times_sec[valid]
@@ -89,7 +97,7 @@ def compute_causal_bars_from_swaps(
     v_arr = sol_vols[valid]
     b_arr = is_buy[valid]
     tr_arr = trader_ids[valid]
-    ps_arr = is_pumpswap[valid]
+    arb_arr = is_arb_bot[valid]
 
     if t_arr.size > 0:
         order = np.argsort(t_arr, kind="mergesort")
@@ -98,7 +106,7 @@ def compute_causal_bars_from_swaps(
         v_arr = v_arr[order]
         b_arr = b_arr[order]
         tr_arr = tr_arr[order]
-        ps_arr = ps_arr[order]
+        arb_arr = arb_arr[order]
         bar_idx = np.clip(np.ceil(t_arr / float(bar_seconds)).astype(np.int64) - 1, 0, num_bars - 1)
     else:
         bar_idx = np.empty(0, dtype=np.int64)
@@ -108,6 +116,7 @@ def compute_causal_bars_from_swaps(
     cum_vol = 0.0
     cum_signed_vol = 0.0
     cum_swaps = 0
+    seen_traders: set[int] = set()
 
     ptr = 0
     n_total = bar_idx.size
@@ -125,7 +134,7 @@ def compute_causal_bars_from_swaps(
             v_sl = v_arr[start:end]
             buy_sl = b_arr[start:end]
             tr_sl = tr_arr[start:end]
-            ps_sl = ps_arr[start:end]
+            arb_sl = arb_arr[start:end]
 
             close_p = float(p_sl[-1])
             high_p = float(np.max(p_sl))
@@ -134,22 +143,51 @@ def compute_causal_bars_from_swaps(
             buy_v = float(np.sum(v_sl[buy_sl]))
             sell_v = tot_v - buy_v
             vwap_p = float(np.sum(p_sl * v_sl) / max(tot_v, 1e-12))
-            ps_v = float(np.sum(v_sl[ps_sl]))
 
-            running_peak = max(running_peak, high_p)
-            cum_vol += tot_v
-            cum_signed_vol += buy_v - sell_v
-            cum_swaps += n_sw
+            # Organic vs atomic arb/MEV bot decomposition
+            arb_v = float(np.sum(v_sl[arb_sl]))
+            org_mask = ~arb_sl
+            org_v = tot_v - arb_v
+            org_buy_v = float(np.sum(v_sl[org_mask & buy_sl]))
+            org_sell_v = org_v - org_buy_v
+            arb_share = arb_v / (tot_v + eps)
+            org_ofi = (org_buy_v - org_sell_v) / (org_v + eps)
 
-            # Unique traders & concentration within bar
+            # Average buy vs sell trade size ratio (whale accumulation vs retail exit)
+            n_buy_sw = int(np.sum(buy_sl))
+            n_sell_sw = n_sw - n_buy_sw
+            avg_buy = buy_v / max(n_buy_sw, 1) if n_buy_sw > 0 else 0.0
+            avg_sell = sell_v / max(n_sell_sw, 1) if n_sell_sw > 0 else 0.0
+            bs_size_log_ratio = math.log((avg_buy + 1e-4) / (avg_sell + 1e-4))
+
+            # Strictly causal repeat-trader ratio (traders already active in bars < b)
             uniq_tr, inv = np.unique(tr_sl, return_inverse=True)
             n_uniq = int(uniq_tr.size)
             tr_vols = np.bincount(inv, weights=v_sl)
             top_tr_share = float(np.max(tr_vols) / (tot_v + eps))
             whale_share = float(np.max(v_sl) / (tot_v + eps))
 
-            n_buyers = int(np.unique(tr_sl[buy_sl]).size) if np.any(buy_sl) else 0
-            n_sellers = int(np.unique(tr_sl[~buy_sl]).size) if np.any(~buy_sl) else 0
+            if seen_traders:
+                repeat_count = sum(1 for t_id in tr_sl.tolist() if t_id in seen_traders)
+                repeat_ratio = float(repeat_count) / float(n_sw)
+            else:
+                repeat_ratio = 0.0
+            seen_traders.update(uniq_tr.tolist())
+
+            # Intra-bar tick-to-tick realized volatility
+            if n_sw >= 2:
+                tick_log_rets = np.diff(np.log(np.maximum(p_sl, 1e-12)))
+                intra_vol = float(np.std(tick_log_rets))
+            else:
+                intra_vol = 0.0
+
+            running_peak = max(running_peak, high_p)
+            cum_vol += tot_v
+            cum_signed_vol += buy_v - sell_v
+            cum_swaps += n_sw
+
+            n_buyers = int(np.unique(tr_sl[buy_sl]).size) if n_buy_sw > 0 else 0
+            n_sellers = int(np.unique(tr_sl[~buy_sl]).size) if n_sell_sw > 0 else 0
 
             log_ret_1m = math.log(max(close_p, 1e-12) / max(prev_close, 1e-12))
             log_p_vs_grad = math.log(max(close_p, 1e-12) / max(grad_init_price, 1e-12))
@@ -158,7 +196,6 @@ def compute_causal_bars_from_swaps(
             ofi = (buy_v - sell_v) / (tot_v + eps)
             bs_ratio = (n_buyers - n_sellers) / (n_buyers + n_sellers + eps)
             avg_sz = math.log1p(tot_v / n_sw)
-            ps_share = ps_v / (tot_v + eps)
 
             feats[b, 0] = 1.0
             feats[b, 1] = np.clip(log_ret_1m, -5.0, 5.0)
@@ -175,11 +212,15 @@ def compute_causal_bars_from_swaps(
             feats[b, 12] = whale_share
             feats[b, 13] = top_tr_share
             feats[b, 14] = avg_sz
-            feats[b, 15] = ps_share
+            feats[b, 15] = arb_share
+            feats[b, 16] = math.log1p(max(org_v, 0.0))
+            feats[b, 17] = org_ofi
+            feats[b, 18] = np.clip(bs_size_log_ratio, -6.0, 6.0)
+            feats[b, 19] = repeat_ratio
+            feats[b, 20] = np.clip(intra_vol, 0.0, 5.0)
             prev_close = close_p
             bar_sol_vols[b] = tot_v
         else:
-            # No swaps in this minute -> carry forward price state cleanly, zero flow
             close_p = prev_close
             feats[b, 0] = 0.0
             feats[b, 1] = 0.0
@@ -189,10 +230,10 @@ def compute_causal_bars_from_swaps(
             bar_sol_vols[b] = 0.0
 
         # Cumulative strictly causal state features updated for every bar
-        feats[b, 16] = math.log1p(max(cum_vol, 0.0))
-        feats[b, 17] = cum_signed_vol / (cum_vol + eps)
-        feats[b, 18] = (prev_close - running_peak) / (running_peak + 1e-12)
-        feats[b, 19] = math.log1p(b + 1)
+        feats[b, 21] = math.log1p(max(cum_vol, 0.0))
+        feats[b, 22] = cum_signed_vol / (cum_vol + eps)
+        feats[b, 23] = (prev_close - running_peak) / (running_peak + 1e-12)
+        feats[b, 24] = math.log1p(b + 1)
 
         close_prices[b] = prev_close
         cum_swaps_arr[b] = cum_swaps
@@ -218,7 +259,6 @@ class RobustFeatureScaler:
         bars_train: np.ndarray,
         clip_value: float = 8.0,
     ) -> RobustFeatureScaler:
-        """Fit strictly on TRAIN split arrays."""
         if static_train.ndim != 2 or bars_train.ndim != 3:
             raise ValueError("Expected static [N, F_s] and bars [N, T, F_b]")
         s_med = np.median(static_train, axis=0).astype(np.float32)
