@@ -1,4 +1,4 @@
-"""Event-driven, Long-Only, Post-Migration, Non-HFT Execution Simulator."""
+"""Event-driven, Long-Only, Post-Migration, Non-HFT Execution Simulator with AMM Reserve Impact."""
 
 from __future__ import annotations
 
@@ -31,10 +31,18 @@ def _compute_leg_cost_bps(
     impact_coeff_bps: float,
     cost_multiplier: float,
     has_live_swap: bool = True,
+    est_pool_sol_reserve: float | None = None,
 ) -> float:
-    """Realistic AMM fee + baseline slippage + liquidity-aware price impact (bps)."""
+    """Realistic AMM LP fee + slippage + constant-product reserve/volume impact (bps)."""
     eff_vol = max(window_sol_vol, 0.05)
-    impact_bps = min(impact_coeff_bps * (trade_size_sol / eff_vol), 1500.0)
+    vol_impact_bps = min(impact_coeff_bps * (trade_size_sol / eff_vol), 1500.0)
+    if est_pool_sol_reserve is not None:
+        safe_res = max(float(est_pool_sol_reserve), 0.5)
+        amm_impact_bps = min(10_000.0 * trade_size_sol / (safe_res + trade_size_sol), 1500.0)
+        # Use AMM reserve impact when live liquidity exists, conservatively bounded by volume impact
+        impact_bps = max(amm_impact_bps, vol_impact_bps) if has_live_swap else max(amm_impact_bps, 250.0)
+    else:
+        impact_bps = vol_impact_bps
     illiquidity_penalty = 0.0 if has_live_swap else 400.0
     return (base_fee_bps + base_slippage_bps + impact_bps + illiquidity_penalty) * cost_multiplier
 
@@ -50,6 +58,7 @@ def run_post_migration_backtest(
     min_expected_net_return: float | None = None,
     max_rug_prob: float | None = None,
     min_anomaly_zscore: float | None = None,
+    max_pool_token_drain_ratio: float | None = None,
     anomaly_mean_train: float = 0.0,
     anomaly_std_train: float = 1.0,
     seed: int = 42,
@@ -61,8 +70,17 @@ def run_post_migration_backtest(
     thr_ret = cfg.min_expected_net_return if min_expected_net_return is None else min_expected_net_return
     thr_rug = cfg.max_rug_prob if max_rug_prob is None else max_rug_prob
     thr_anom = cfg.min_anomaly_zscore if min_anomaly_zscore is None else min_anomaly_zscore
+    thr_drain = (
+        cfg.max_pool_token_drain_ratio
+        if max_pool_token_drain_ratio is None
+        else max_pool_token_drain_ratio
+    )
 
     anom_z = (anomaly_score - anomaly_mean_train) / max(anomaly_std_train, 1e-6)
+
+    has_entry_live_col = "entry_has_live_swap" in decisions_df.columns
+    has_reserve_col = "est_pool_sol_reserve" in decisions_df.columns
+    has_drain_col = "pool_token_drain_ratio" in decisions_df.columns
 
     df = decisions_df.with_columns(
         pl.Series("pred_return", pred_return.astype(np.float64)),
@@ -93,12 +111,14 @@ def run_post_migration_backtest(
         while recent_entry_times and (dec_t - recent_entry_times[0]) >= timedelta(hours=1):
             recent_entry_times.popleft()
 
-        # Signal entry rule
+        # Causal signal & anti-cornered-rug-farm entry rules
         if row["pred_return"] < thr_ret:
             continue
         if row["pred_rug_prob"] > thr_rug:
             continue
         if row["anomaly_z"] < thr_anom:
+            continue
+        if has_drain_col and float(row["pool_token_drain_ratio"]) > thr_drain:
             continue
 
         # Risk & non-HFT constraints
@@ -113,6 +133,9 @@ def run_post_migration_backtest(
         if entry_t <= grad_t:
             raise RuntimeError(f"Post-migration violation detected for mint={mint}: {entry_t} <= {grad_t}")
 
+        entry_live = bool(row["entry_has_live_swap"]) if has_entry_live_col else True
+        pool_res = float(row["est_pool_sol_reserve"]) if has_reserve_col else None
+
         entry_cost_bps = _compute_leg_cost_bps(
             trade_size_sol=cfg.trade_size_sol,
             window_sol_vol=float(row["entry_window_sol_vol"]),
@@ -120,7 +143,8 @@ def run_post_migration_backtest(
             base_slippage_bps=cfg.base_slippage_bps_per_leg,
             impact_coeff_bps=cfg.impact_coeff_bps,
             cost_multiplier=cost_multiplier,
-            has_live_swap=True,
+            has_live_swap=entry_live,
+            est_pool_sol_reserve=pool_res,
         )
         exit_cost_bps = _compute_leg_cost_bps(
             trade_size_sol=cfg.trade_size_sol,
@@ -130,6 +154,7 @@ def run_post_migration_backtest(
             impact_coeff_bps=cfg.impact_coeff_bps,
             cost_multiplier=cost_multiplier,
             has_live_swap=bool(row["exit_has_live_swap"]),
+            est_pool_sol_reserve=pool_res,
         )
 
         entry_eff_price = float(row["entry_price"]) * (1.0 + entry_cost_bps / 10_000.0)
@@ -162,6 +187,7 @@ def run_post_migration_backtest(
                 "exit_cost_bps": exit_cost_bps,
                 "net_return": net_ret,
                 "net_pnl_sol": net_pnl_sol,
+                "entry_has_live_swap": entry_live,
                 "exit_has_live_swap": bool(row["exit_has_live_swap"]),
             }
         )
@@ -187,6 +213,7 @@ def run_post_migration_backtest(
                 "exit_cost_bps": pl.Float64,
                 "net_return": pl.Float64,
                 "net_pnl_sol": pl.Float64,
+                "entry_has_live_swap": pl.Boolean,
                 "exit_has_live_swap": pl.Boolean,
             }
         )
@@ -208,6 +235,7 @@ def run_post_migration_backtest(
             "min_expected_net_return": thr_ret,
             "max_rug_prob": thr_rug,
             "min_anomaly_zscore": thr_anom,
+            "max_pool_token_drain_ratio": thr_drain,
         },
         max_observed_trades_per_hour=max_trades_1h,
     )
@@ -220,65 +248,72 @@ def calibrate_policy_on_validation(
     val_anomaly_score: np.ndarray,
     cfg: BacktestConfig,
     horizon_minutes: int,
+    train_anomaly_mean: float | None = None,
+    train_anomaly_std: float | None = None,
     seed: int = 42,
 ) -> tuple[dict[str, float], BacktestResult]:
-    """Select entry thresholds EXCLUSIVELY on validation (never touching test!)."""
-    anom_mean = float(np.mean(val_anomaly_score))
-    anom_std = float(np.std(val_anomaly_score))
+    """Select entry thresholds EXCLUSIVELY on validation using TRAIN anomaly stats (never touching test!)."""
+    anom_mean = float(np.mean(val_anomaly_score)) if train_anomaly_mean is None else float(train_anomaly_mean)
+    anom_std = float(np.std(val_anomaly_score)) if train_anomaly_std is None else float(train_anomaly_std)
 
-    # Candidate threshold grid grounded in validation prediction quantiles + config default
+    # Long-only EV invariant: NEVER calibrate an entry threshold < 0.0 (never trade negative-EV predictions!)
     q_grid = sorted(
         set(
-            [cfg.min_expected_net_return]
-            + [float(np.quantile(val_pred_return, q)) for q in (0.60, 0.75, 0.85, 0.90)]
+            [0.0, max(0.0, float(cfg.min_expected_net_return)), 0.05]
+            + [max(0.0, float(np.quantile(val_pred_return, q))) for q in (0.75, 0.85, 0.90, 0.95)]
         )
     )
-    rug_grid = sorted(set([cfg.max_rug_prob, 0.40, 0.60]))
+    rug_grid = sorted(set([cfg.max_rug_prob, 0.30, 0.45]))
+    anom_grid = sorted(set([cfg.min_anomaly_zscore, -0.5, 0.0]))
 
     best_score = -1e9
     best_params = {
-        "min_expected_net_return": cfg.min_expected_net_return,
-        "max_rug_prob": cfg.max_rug_prob,
-        "min_anomaly_zscore": cfg.min_anomaly_zscore,
-        "anomaly_mean_val": anom_mean,
-        "anomaly_std_val": anom_std,
+        "min_expected_net_return": float(cfg.min_expected_net_return),
+        "max_rug_prob": float(cfg.max_rug_prob),
+        "min_anomaly_zscore": float(cfg.min_anomaly_zscore),
+        "max_pool_token_drain_ratio": float(cfg.max_pool_token_drain_ratio),
+        "anomaly_mean_train": anom_mean,
+        "anomaly_std_train": anom_std,
     }
     best_res: BacktestResult | None = None
 
     for r_thr in q_grid:
         for rug_thr in rug_grid:
-            res = run_post_migration_backtest(
-                decisions_df=val_decisions_df,
-                pred_return=val_pred_return,
-                pred_rug_prob=val_pred_rug_prob,
-                anomaly_score=val_anomaly_score,
-                cfg=cfg,
-                horizon_minutes=horizon_minutes,
-                cost_multiplier=1.0,
-                min_expected_net_return=r_thr,
-                max_rug_prob=rug_thr,
-                min_anomaly_zscore=cfg.min_anomaly_zscore,
-                anomaly_mean_train=anom_mean,
-                anomaly_std_train=anom_std,
-                seed=seed,
-            )
-            n_tr = res.metrics["num_trades"]
-            # Require at least a minimum number of trades to avoid 1-trade overfitting
-            if n_tr < 5:
-                continue
-            score = res.metrics["per_trade_sharpe"]
-            if score > best_score:
-                best_score = score
-                best_res = res
-                best_params = {
-                    "min_expected_net_return": float(r_thr),
-                    "max_rug_prob": float(rug_thr),
-                    "min_anomaly_zscore": float(cfg.min_anomaly_zscore),
-                    "anomaly_mean_val": anom_mean,
-                    "anomaly_std_val": anom_std,
-                }
+            for a_thr in anom_grid:
+                res = run_post_migration_backtest(
+                    decisions_df=val_decisions_df,
+                    pred_return=val_pred_return,
+                    pred_rug_prob=val_pred_rug_prob,
+                    anomaly_score=val_anomaly_score,
+                    cfg=cfg,
+                    horizon_minutes=horizon_minutes,
+                    cost_multiplier=1.0,
+                    min_expected_net_return=r_thr,
+                    max_rug_prob=rug_thr,
+                    min_anomaly_zscore=a_thr,
+                    max_pool_token_drain_ratio=cfg.max_pool_token_drain_ratio,
+                    anomaly_mean_train=anom_mean,
+                    anomaly_std_train=anom_std,
+                    seed=seed,
+                )
+                n_tr = res.metrics["num_trades"]
+                if n_tr < 5:
+                    continue
+                score = res.metrics["per_trade_sortino"]
+                if score > best_score:
+                    best_score = score
+                    best_res = res
+                    best_params = {
+                        "min_expected_net_return": float(r_thr),
+                        "max_rug_prob": float(rug_thr),
+                        "min_anomaly_zscore": float(a_thr),
+                        "max_pool_token_drain_ratio": float(cfg.max_pool_token_drain_ratio),
+                        "anomaly_mean_train": anom_mean,
+                        "anomaly_std_train": anom_std,
+                    }
 
     if best_res is None:
+        fallback_r = max(0.0, float(cfg.min_expected_net_return))
         best_res = run_post_migration_backtest(
             decisions_df=val_decisions_df,
             pred_return=val_pred_return,
@@ -287,14 +322,15 @@ def calibrate_policy_on_validation(
             cfg=cfg,
             horizon_minutes=horizon_minutes,
             cost_multiplier=1.0,
-            min_expected_net_return=float(np.quantile(val_pred_return, 0.80)),
-            max_rug_prob=0.65,
+            min_expected_net_return=fallback_r,
+            max_rug_prob=cfg.max_rug_prob,
             min_anomaly_zscore=cfg.min_anomaly_zscore,
+            max_pool_token_drain_ratio=cfg.max_pool_token_drain_ratio,
             anomaly_mean_train=anom_mean,
             anomaly_std_train=anom_std,
             seed=seed,
         )
-        best_params["min_expected_net_return"] = float(np.quantile(val_pred_return, 0.80))
-        best_params["max_rug_prob"] = 0.65
+        best_params["min_expected_net_return"] = fallback_r
+        best_params["max_rug_prob"] = float(cfg.max_rug_prob)
 
     return best_params, best_res

@@ -1,4 +1,4 @@
-"""Audit Gate 3: Transformer Attention Causality Proof, Determinism, Gradient Health & Tiny-Batch Overfit."""
+"""Audit Gate 3: Strict Intra-Sequence & Future Causal Mask Proof, Determinism, Gradients & Capacity."""
 
 from __future__ import annotations
 
@@ -6,22 +6,21 @@ import copy
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
 
 from trat.audit.core import AuditReport
 from trat.config import ExperimentConfig
-from trat.data.dataset import PostMigrationDecisionDataset
-from trat.models.losses import compute_multitask_loss
+from trat.data.dataset import PostMigrationTokenDataset, TensorBatcher
+from trat.models.losses import compute_finetune_loss
 from trat.models.transformer import PostMigAnomalyTransformer
 from trat.training.engine import resolve_device, seed_everything
 
 
 def run_stage3_model_audit(
     model: PostMigAnomalyTransformer,
-    train_ds: PostMigrationDecisionDataset,
+    train_ds: PostMigrationTokenDataset,
     cfg: ExperimentConfig,
 ) -> AuditReport:
-    """Verify exact Transformer causal masking, determinism, finite gradients, and learning capacity."""
+    """Verify exact intra-sequence causal masking, determinism, finite gradients, and capacity."""
     report = AuditReport(
         stage="stage3_model_integrity",
         title="Transformer Attention Causality, Gradient Health & Capacity Audit",
@@ -32,62 +31,129 @@ def run_stage3_model_audit(
     probe_model = copy.deepcopy(model).to(device)
     probe_model.eval()
 
-    loader = DataLoader(train_ds, batch_size=min(16, len(train_ds)), shuffle=False)
-    batch = next(iter(loader))
-    static_x = batch["static_x"].to(device)
-    bars_x = batch["bars_x"].to(device)
-    valid_mask = batch["valid_mask"].to(device)
-    decision_bar = batch["decision_bar"].to(device)
-    t_ret = batch["target_return"].to(device)
-    t_win = batch["target_win"].to(device)
-    t_rug = batch["target_rug"].to(device)
+    batcher = TensorBatcher(
+        train_ds,
+        batch_size=min(16, max(1, len(train_ds))),
+        device=device,
+        shuffle=False,
+        only_with_decisions=True,
+        gpu_resident=True,
+    )
+    batch = next(iter(batcher))
+    static_x = batch["static_x"]
+    bars_x = batch["bars_x"]
+    has_activity = batch["has_activity"]
+    dec_mask = batch["dec_mask"]
+    t_ret = batch["target_simple_ret"]
+    t_win = batch["target_win"]
+    t_rug = batch["target_rug"]
+    dec_weight = batch["dec_weight"]
 
     n_params = sum(p.numel() for p in probe_model.parameters() if p.requires_grad)
 
-    # 1. Exact Causal Attention Masking Proof:
-    # Even if we unmask ALL future positions in valid_mask AND inject huge perturbations (+50.0)
-    # strictly AFTER decision_bar, the lower-triangular causal attention mask MUST guarantee
-    # zero effect on pred_return, pred_win_logit, pred_rug_logit, and anomaly_score at decision_bar!
+    # 1. GOLD-STANDARD INTRA-SEQUENCE & FUTURE CAUSAL ATTENTION PROOF
+    # Test A: Perturb ALL bars strictly AFTER cutoff `d` (+50.0) -> ALL decision & anomaly outputs
+    #         at bars `0..d` MUST be completely invariant (delta == 0.0)!
+    # Test B: Perturb bar `d` ITSELF (+50.0) -> next-bar predictions FOR bar `d`
+    #         (`next_bar_mu[:, d]`, `next_bar_logscale[:, d]`, `next_activity_logit[:, d]`)
+    #         MUST be completely invariant (proving `is_causal=True` prevents peeking at bar `d`!).
     with torch.no_grad():
-        full_valid = torch.ones_like(valid_mask, dtype=torch.bool)
-        # Only test samples where decision_bar < max_bars - 1 so future bars exist
-        max_b = bars_x.shape[1]
-        clamped_dec = torch.clamp(decision_bar, max=max_b - 2)
-        out_orig = probe_model(static_x, bars_x, full_valid, clamped_dec)
+        seq_t = bars_x.shape[1]
+        cutoff_d = min(10, seq_t - 2)
+        out_orig = probe_model.forward_sequence(static_x, bars_x, has_activity=has_activity)
 
-        bars_pert = bars_x.clone()
-        for i in range(bars_x.shape[0]):
-            d = int(clamped_dec[i].item())
-            bars_pert[i, d + 1 :, :] = bars_pert[i, d + 1 :, :] + 50.0
-        out_pert = probe_model(static_x, bars_pert, full_valid, clamped_dec)
+        # Test A: future > cutoff_d
+        bars_fut = bars_x.clone()
+        bars_fut[:, cutoff_d + 1 :, :] += 50.0
+        out_fut = probe_model.forward_sequence(static_x, bars_fut, has_activity=has_activity)
 
-        max_ret_diff = float((out_orig.pred_return - out_pert.pred_return).abs().max().item())
-        max_win_diff = float((out_orig.pred_win_logit - out_pert.pred_win_logit).abs().max().item())
-        max_rug_diff = float((out_orig.pred_rug_logit - out_pert.pred_rug_logit).abs().max().item())
-        max_anom_diff = float((out_orig.anomaly_score - out_pert.anomaly_score).abs().max().item())
-        max_causal_diff = max(max_ret_diff, max_win_diff, max_rug_diff, max_anom_diff)
+        max_ret_diff = float(
+            (out_orig.pred_return[:, : cutoff_d + 1] - out_fut.pred_return[:, : cutoff_d + 1])
+            .abs()
+            .max()
+            .item()
+        )
+        max_q_diff = float(
+            (out_orig.pred_quantiles[:, : cutoff_d + 1] - out_fut.pred_quantiles[:, : cutoff_d + 1])
+            .abs()
+            .max()
+            .item()
+        )
+        max_win_diff = float(
+            (out_orig.pred_win_logit[:, : cutoff_d + 1] - out_fut.pred_win_logit[:, : cutoff_d + 1])
+            .abs()
+            .max()
+            .item()
+        )
+        max_rug_diff = float(
+            (out_orig.pred_rug_logit[:, : cutoff_d + 1] - out_fut.pred_rug_logit[:, : cutoff_d + 1])
+            .abs()
+            .max()
+            .item()
+        )
+        max_anom_diff = float(
+            (out_orig.anomaly_score[:, : cutoff_d + 1] - out_fut.anomaly_score[:, : cutoff_d + 1])
+            .abs()
+            .max()
+            .item()
+        )
+
+        # Test B: perturb bar `cutoff_d` itself -> next_bar predictions AT `cutoff_d` must NOT move!
+        bars_self = bars_x.clone()
+        bars_self[:, cutoff_d, :] += 50.0
+        out_self = probe_model.forward_sequence(static_x, bars_self, has_activity=has_activity)
+        max_self_mu_diff = float(
+            (out_orig.next_bar_mu[:, cutoff_d] - out_self.next_bar_mu[:, cutoff_d]).abs().max().item()
+        )
+        max_self_ls_diff = float(
+            (out_orig.next_bar_logscale[:, cutoff_d] - out_self.next_bar_logscale[:, cutoff_d])
+            .abs()
+            .max()
+            .item()
+        )
+        max_self_act_diff = float(
+            (out_orig.next_activity_logit[:, cutoff_d] - out_self.next_activity_logit[:, cutoff_d])
+            .abs()
+            .max()
+            .item()
+        )
+
+        max_causal_diff = max(
+            max_ret_diff,
+            max_q_diff,
+            max_win_diff,
+            max_rug_diff,
+            max_anom_diff,
+            max_self_mu_diff,
+            max_self_ls_diff,
+            max_self_act_diff,
+        )
 
     report.add_check(
         name="transformer_causal_mask_proof",
         passed=(max_causal_diff < 1e-4),
         message=(
-            f"Injected +50.0 future bar perturbation with unmasked future keys: "
-            f"max output delta at decision_bar = {max_causal_diff:.2e}."
+            f"Injected +50.0 perturbations at bars > {cutoff_d} AND at bar {cutoff_d} itself: "
+            f"max causal leakage delta = {max_causal_diff:.2e}."
         ),
         metrics={
             "trainable_parameters": n_params,
             "max_ret_diff": max_ret_diff,
+            "max_quant_diff": max_q_diff,
             "max_win_diff": max_win_diff,
             "max_rug_diff": max_rug_diff,
             "max_anom_diff": max_anom_diff,
+            "max_self_bar_next_mu_diff": max_self_mu_diff,
+            "max_self_bar_next_logscale_diff": max_self_ls_diff,
+            "max_self_bar_next_act_diff": max_self_act_diff,
         },
         critical=True,
     )
 
     # 2. Determinism check in eval mode
     with torch.no_grad():
-        out_a = probe_model(static_x, bars_x, valid_mask, decision_bar)
-        out_b = probe_model(static_x, bars_x, valid_mask, decision_bar)
+        out_a = probe_model.forward_sequence(static_x, bars_x, has_activity=has_activity)
+        out_b = probe_model.forward_sequence(static_x, bars_x, has_activity=has_activity)
         det_diff = float((out_a.pred_return - out_b.pred_return).abs().max().item())
 
     report.add_check(
@@ -101,8 +167,20 @@ def run_stage3_model_audit(
     # 3. Finite gradient flow across all trainable parameters
     probe_model.train()
     probe_model.zero_grad(set_to_none=True)
-    out_g = probe_model(static_x, bars_x, valid_mask, decision_bar)
-    loss_g, _ = compute_multitask_loss(out_g, bars_x, valid_mask, t_ret, t_win, t_rug, cfg.loss)
+    out_g = probe_model.forward_sequence(static_x, bars_x, has_activity=has_activity)
+    loss_g, _, _ = compute_finetune_loss(
+        out_g,
+        bars_x,
+        has_activity,
+        dec_mask,
+        t_ret,
+        t_win,
+        t_rug,
+        dec_weight,
+        anom_idx=probe_model.anom_idx,
+        cfg=cfg.loss,
+        student_t_df=cfg.model.student_t_df,
+    )
     loss_g.backward()
 
     non_finite_grads = 0
@@ -145,8 +223,20 @@ def run_stage3_model_audit(
     losses: list[float] = []
     for _ in range(35):
         opt.zero_grad(set_to_none=True)
-        o = overfit_model(static_x, bars_x, valid_mask, decision_bar)
-        l, _ = compute_multitask_loss(o, bars_x, valid_mask, t_ret, t_win, t_rug, cfg.loss)
+        o = overfit_model.forward_sequence(static_x, bars_x, has_activity=has_activity)
+        l, _, _ = compute_finetune_loss(
+            o,
+            bars_x,
+            has_activity,
+            dec_mask,
+            t_ret,
+            t_win,
+            t_rug,
+            dec_weight,
+            anom_idx=overfit_model.anom_idx,
+            cfg=cfg.loss,
+            student_t_df=cfg.model.student_t_df,
+        )
         l.backward()
         torch.nn.utils.clip_grad_norm_(overfit_model.parameters(), 1.0)
         opt.step()

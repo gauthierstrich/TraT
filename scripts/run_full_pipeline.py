@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end gated research pipeline with stage timers, live ETA/throughput & resumable checkpoints."""
+"""End-to-end gated research pipeline with stage timers, two-phase training & resumable checkpoints."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="TraT Full Gated Research Pipeline")
     parser.add_argument("--config", type=str, default="configs/local_m3_dev.yaml")
     parser.add_argument("--skip-etl", action="store_true", help="Reuse pre-built processed dataset (e.g. on Colab)")
-    parser.add_argument("--fresh", action="store_true", help="Start training from epoch 1 ignoring latest_checkpoint.pt")
+    parser.add_argument("--fresh", action="store_true", help="Start training from scratch ignoring checkpoints")
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -69,7 +69,7 @@ def main() -> None:
             Path(cfg.data.processed_dir), cfg.provenance.expected_dataset_dirname
         )
 
-    print("\n[Stage 2/6] Audit Gates 1 (Splits/Embargo) & 2 (Future-Perturbation Causality)...", flush=True)
+    print("\n[Stage 2/6] Audit Gates 1 (Splits/Embargo) & 2 (Causality & Zero-Saturation Tensors)...", flush=True)
     t1 = time.perf_counter()
     r1 = run_stage1_splits_audit(cfg)
     print(f"[Gate 1] PASS ({time.perf_counter() - t1:.1f}s) | {r1.summary_counts}", flush=True)
@@ -77,12 +77,12 @@ def main() -> None:
     r2 = run_stage2_causality_audit(cfg)
     print(f"[Gate 2] PASS ({time.perf_counter() - t2:.1f}s) | {r2.summary_counts}", flush=True)
 
-    print("\n[Stage 3/6] Loading tensors & running Gate 3 (Transformer Causal Mask + Grad Check)...", flush=True)
+    print("\n[Stage 3/6] Loading tensors & running Gate 3 (Intra-Sequence Causal Mask + Grad Check)...", flush=True)
     t3 = time.perf_counter()
     roundtrip_bps = 2.0 * (cfg.backtest.base_fee_bps_per_leg + cfg.backtest.base_slippage_bps_per_leg)
-    datasets, dfs, meta = load_processed_splits(
+    token_ds, decision_ds, dfs, meta = load_processed_splits(
         cfg.data.processed_dir,
-        return_clip_train=cfg.loss.return_clip_train_only,
+        return_clip_upper_train=cfg.loss.return_clip_upper_train_only,
         net_cost_bps_roundtrip=roundtrip_bps,
     )
     model = PostMigAnomalyTransformer(
@@ -90,23 +90,25 @@ def main() -> None:
         bar_dim=meta["bar_dim"],
         cfg=cfg.model,
     )
-    r3 = run_stage3_model_audit(model, datasets["train"], cfg)
+    r3 = run_stage3_model_audit(model, token_ds["train"], cfg)
     print(
         f"[Gate 3] PASS ({time.perf_counter() - t3:.1f}s) | "
         f"static_dim={meta['static_dim']}, bar_dim={meta['bar_dim']} | {r3.summary_counts}",
         flush=True,
     )
 
-    print("\n[Stage 4/6] Training Baselines & PostMigAnomalyTransformer (live throughput & ETA)...", flush=True)
+    print("\n[Stage 4/6] Training Baselines (Ridge/HistGBDT/Momentum) & Two-Phase Transformer...", flush=True)
     t4 = time.perf_counter()
-    baselines = fit_and_predict_baselines(datasets["train"], datasets["val"], datasets["test"])
+    baselines = fit_and_predict_baselines(
+        decision_ds["train"], decision_ds["val"], decision_ds["test"], seed=cfg.seed
+    )
     run_res = train_transformer(
-        model, datasets["train"], datasets["val"], datasets["test"], cfg, fresh_start=args.fresh
+        model, token_ds["train"], token_ds["val"], token_ds["test"], cfg, fresh_start=args.fresh
     )
     print(
         f"[Train] Done in {time.perf_counter() - t4:.1f}s | device={run_res.device} | "
         f"resumed_from={run_res.resumed_from_epoch} | best_epoch={run_res.best_epoch} | "
-        f"best_val_loss={run_res.best_val_loss:.5f}",
+        f"best_val_sup_loss={run_res.best_val_supervised_loss:.5f}",
         flush=True,
     )
 
@@ -125,6 +127,8 @@ def main() -> None:
         val_anomaly_score=run_res.val_bundle.anomaly_score,
         cfg=cfg.backtest,
         horizon_minutes=horizon_min,
+        train_anomaly_mean=run_res.train_anomaly_mean,
+        train_anomaly_std=run_res.train_anomaly_std,
         seed=cfg.seed,
     )
     test_bt = run_post_migration_backtest(
@@ -138,8 +142,9 @@ def main() -> None:
         min_expected_net_return=cal_params["min_expected_net_return"],
         max_rug_prob=cal_params["max_rug_prob"],
         min_anomaly_zscore=cal_params["min_anomaly_zscore"],
-        anomaly_mean_train=cal_params["anomaly_mean_val"],
-        anomaly_std_train=cal_params["anomaly_std_val"],
+        max_pool_token_drain_ratio=cal_params["max_pool_token_drain_ratio"],
+        anomaly_mean_train=cal_params["anomaly_mean_train"],
+        anomaly_std_train=cal_params["anomaly_std_train"],
         seed=cfg.seed,
     )
 

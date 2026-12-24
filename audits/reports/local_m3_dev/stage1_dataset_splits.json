@@ -2,7 +2,7 @@
   "stage": "stage1_dataset_splits",
   "title": "Temporal Split Integrity, Purge/Embargo & Zero-Leakage Audit",
   "experiment_name": "local_m3_dev",
-  "created_at_utc": "2026-12-24T15:07:04.772340+00:00",
+  "created_at_utc": "2026-12-24T15:42:58.084206+00:00",
   "overall_status": "PASS",
   "summary_counts": {
     "PASS": 5,

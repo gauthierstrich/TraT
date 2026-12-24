@@ -32,6 +32,10 @@ def run_stage5_backtest_audit(
     trades = primary_test_result.trades_df
     horizon_min = int((cfg.data.horizon_bars * cfg.data.bar_seconds) // 60)
 
+    anom_mean = calibrated_params.get("anomaly_mean_train", calibrated_params.get("anomaly_mean_val", 0.0))
+    anom_std = calibrated_params.get("anomaly_std_train", calibrated_params.get("anomaly_std_val", 1.0))
+    max_drain = calibrated_params.get("max_pool_token_drain_ratio", cfg.backtest.max_pool_token_drain_ratio)
+
     # 1. Strict Post-Migration & Delay Compliance across every executed trade
     if trades.height > 0:
         viol_post_mig = int(
@@ -51,7 +55,12 @@ def run_stage5_backtest_audit(
 
     report.add_check(
         name="strict_post_migration_execution",
-        passed=(viol_post_mig == 0 and viol_delay == 0 and cfg.backtest.long_only and cfg.backtest.post_migration_only),
+        passed=(
+            viol_post_mig == 0
+            and viol_delay == 0
+            and cfg.backtest.long_only
+            and cfg.backtest.post_migration_only
+        ),
         message=(
             f"Executed {trades.height} test trades: post_mig_violations={viol_post_mig}, "
             f"delay_violations={viol_delay}, long_only={cfg.backtest.long_only}."
@@ -67,7 +76,9 @@ def run_stage5_backtest_audit(
 
     # 2. Strict Non-HFT Turnover & Holding Period Compliance
     max_tph = primary_test_result.max_observed_trades_per_hour
-    non_hft_ok = (min_hold >= cfg.backtest.min_holding_minutes) and (max_tph <= cfg.backtest.max_trades_per_hour)
+    non_hft_ok = (min_hold >= cfg.backtest.min_holding_minutes) and (
+        max_tph <= cfg.backtest.max_trades_per_hour
+    )
     report.add_check(
         name="non_hft_compliance",
         passed=non_hft_ok,
@@ -98,16 +109,16 @@ def run_stage5_backtest_audit(
             min_expected_net_return=calibrated_params["min_expected_net_return"],
             max_rug_prob=calibrated_params["max_rug_prob"],
             min_anomaly_zscore=calibrated_params["min_anomaly_zscore"],
-            anomaly_mean_train=calibrated_params["anomaly_mean_val"],
-            anomaly_std_train=calibrated_params["anomaly_std_val"],
+            max_pool_token_drain_ratio=max_drain,
+            anomaly_mean_train=anom_mean,
+            anomaly_std_train=anom_std,
             seed=cfg.seed,
         )
         stress_results[f"cost_{mult:.1f}x"] = res.metrics
 
-    # Monotonic cost sanity check: higher transaction cost MUST NOT improve total PnL!
     pnl_1x = stress_results["cost_1.0x"]["total_net_pnl_sol"]
     pnl_2x = stress_results["cost_2.0x"]["total_net_pnl_sol"]
-    cost_monotonic = (pnl_2x <= pnl_1x + 1e-9)
+    cost_monotonic = pnl_2x <= pnl_1x + 1e-9
     report.add_check(
         name="cost_stress_monotonicity",
         passed=cost_monotonic,
@@ -119,11 +130,11 @@ def run_stage5_backtest_audit(
         critical=True,
     )
 
-    # 4. Random-Signal Backtester Anti-Cheat Sanity Check
-    # Run 20 random entry permutations at same threshold quantile; verify simulator has no free-money bug
+    # 4. Tightened Random-Signal Backtester Anti-Cheat Sanity Check
     rng = np.random.default_rng(cfg.seed + 999)
     rand_pnls = []
-    for _ in range(20):
+    rand_means = []
+    for _ in range(25):
         r_sig = rng.permutation(test_pred_return)
         r_rug = rng.permutation(test_pred_rug_prob)
         r_res = run_post_migration_backtest(
@@ -137,25 +148,33 @@ def run_stage5_backtest_audit(
             min_expected_net_return=calibrated_params["min_expected_net_return"],
             max_rug_prob=calibrated_params["max_rug_prob"],
             min_anomaly_zscore=-999.0,
-            anomaly_mean_train=calibrated_params["anomaly_mean_val"],
-            anomaly_std_train=calibrated_params["anomaly_std_val"],
+            max_pool_token_drain_ratio=max_drain,
+            anomaly_mean_train=anom_mean,
+            anomaly_std_train=anom_std,
             seed=cfg.seed,
         )
         rand_pnls.append(r_res.metrics["total_net_pnl_sol"])
+        if r_res.metrics["num_trades"] > 0:
+            rand_means.append(r_res.metrics["mean_net_return"])
 
     mean_rand_pnl = float(np.mean(rand_pnls))
-    # Random entries on memecoins after AMM fees & slippage should NEVER explode into phantom thousands of SOL
-    placebo_sane = mean_rand_pnl < (2.0 * cfg.backtest.trade_size_sol * max(1, trades.height))
+    mean_rand_ret = float(np.mean(rand_means)) if rand_means else 0.0
+    # Compare against unconditional test pool gross mean return (random net return must not beat raw market drift + 15%)
+    raw_pool_mean = float(test_decisions_df["gross_simple_ret"].mean()) if test_decisions_df.height > 0 else 0.0
+    placebo_sane = mean_rand_ret <= max(raw_pool_mean + 0.15, 0.10)
     report.add_check(
         name="random_signal_backtest_placebo",
         passed=placebo_sane,
         message=(
-            f"20 random-signal backtests mean net PnL = {mean_rand_pnl:+.5f} SOL "
-            f"(vs Transformer test net PnL = {pnl_1x:+.5f} SOL)."
+            f"25 random-signal backtests mean net PnL = {mean_rand_pnl:+.5f} SOL "
+            f"(mean_ret={mean_rand_ret:+.4f} vs raw pool drift={raw_pool_mean:+.4f}; "
+            f"Transformer test PnL = {pnl_1x:+.5f} SOL)."
         ),
         metrics={
             "random_signal_mean_pnl_sol": round(mean_rand_pnl, 6),
             "random_signal_std_pnl_sol": round(float(np.std(rand_pnls)), 6),
+            "random_signal_mean_ret": round(mean_rand_ret, 5),
+            "raw_pool_mean_gross_ret": round(raw_pool_mean, 5),
             "transformer_test_pnl_sol": pnl_1x,
             "calibrated_thresholds_from_val": calibrated_params,
         },

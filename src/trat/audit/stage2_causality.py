@@ -1,4 +1,4 @@
-"""Audit Gate 2: Future-Perturbation Lookahead Proof, Post-Migration & Alignment Invariants."""
+"""Audit Gate 2: Future-Perturbation Lookahead Proof, Zero-Saturation Tensors & Alignment Invariants."""
 
 from __future__ import annotations
 
@@ -9,11 +9,16 @@ import polars as pl
 
 from trat.audit.core import AuditReport
 from trat.config import ExperimentConfig
-from trat.data.features import compute_causal_bars_from_swaps
+from trat.data.features import (
+    BAR_FEATURE_NAMES,
+    BAR_FEATURE_TYPES,
+    STATIC_FEATURE_NAMES,
+    compute_causal_bars_from_swaps,
+)
 
 
 def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
-    """Prove mathematically (via future-data perturbation) zero lookahead bias in features & labels."""
+    """Prove zero lookahead bias, zero tensor saturation, and intact pre-migration sell signals."""
     pdir = Path(cfg.data.processed_dir)
     tokens = pl.read_parquet(pdir / "tokens.parquet")
     decisions = pl.read_parquet(pdir / "decisions.parquet")
@@ -22,7 +27,7 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
 
     report = AuditReport(
         stage="stage2_causal_alignment",
-        title="Causal Feature Invariance (Future-Perturbation Proof) & Label Alignment Audit",
+        title="Causal Feature Invariance, Tensor Fidelity & Label Alignment Audit",
         experiment_name=cfg.experiment_name,
     )
 
@@ -84,8 +89,7 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         critical=True,
     )
 
-    # 3. GOLD-STANDARD FUTURE-PERTURBATION INVARIANCE PROOF
-    # Corrupt EVERY raw swap after t_dec(b) -> features[0..b] MUST be identical (max diff == 0.0)!
+    # 3. GOLD-STANDARD FUTURE-PERTURBATION INVARIANCE PROOF (with canonical slot/tx_index ordering)
     swaps_by_mint = {
         k[0]: df for k, df in sample_swaps.partition_by("mint", as_dict=True).items()
     }
@@ -110,42 +114,78 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         df_s = swaps_by_mint[mint]
         grad_us = int(tok["grad_block_time"].timestamp() * 1_000_000)
         rel_sec = (df_s["block_time"].dt.epoch("us").to_numpy() - grad_us).astype(np.float64) / 1e6
+        slots_arr = df_s["slot"].to_numpy().astype(np.int64) if "slot" in df_s.columns else None
+        txi_arr = df_s["tx_index"].to_numpy().astype(np.int64) if "tx_index" in df_s.columns else None
         prices = df_s["price_sol"].to_numpy().astype(np.float64)
         vols = df_s["sol_vol"].to_numpy().astype(np.float64)
+        tok_vols = df_s["token_vol"].to_numpy().astype(np.float64) if "token_vol" in df_s.columns else None
         is_buy = df_s["is_buy"].to_numpy().astype(bool)
+        is_ss = (
+            df_s["is_same_grad_slot"].to_numpy().astype(bool)
+            if "is_same_grad_slot" in df_s.columns
+            else np.zeros(rel_sec.size, dtype=bool)
+        )
         tr_codes = df_s["trader"].fill_null("unknown").cast(pl.Categorical).to_physical().to_numpy()
         is_arb = df_s["is_arb_bot"].to_numpy().astype(bool)
         init_p = float(tok["grad_init_price"])
+        grad_sol = float(tok.get("grad_sol_amount", 85.0))
+        grad_mint = float(tok.get("grad_mint_amount", 206_900_000.0))
 
-        orig_bars, _, _, _ = compute_causal_bars_from_swaps(
-            rel_sec, prices, vols, is_buy, tr_codes, is_arb,
+        orig_bars = compute_causal_bars_from_swaps(
+            rel_sec,
+            prices,
+            vols,
+            is_buy,
+            tr_codes,
+            is_arb,
             grad_init_price=init_p,
             num_bars=cfg.data.max_obs_bars,
             bar_seconds=cfg.data.bar_seconds,
-        )
+            slots=slots_arr,
+            tx_indices=txi_arr,
+            token_vols=tok_vols,
+            is_same_grad_slot=is_ss,
+            grad_sol_amount=grad_sol,
+            grad_mint_amount=grad_mint,
+        )[0]
 
         tokens_tested += 1
+        eff_rel = np.where(is_ss & (rel_sec <= 0.0), 1e-3, rel_sec)
         for b in test_bars:
             cutoff_sec = float((b + 1) * cfg.data.bar_seconds)
-            future_mask = rel_sec > cutoff_sec
+            future_mask = (~is_ss) & (eff_rel > cutoff_sec)
             if not np.any(future_mask):
                 continue
 
             p_mut = prices.copy()
             v_mut = vols.copy()
+            tv_mut = tok_vols.copy() if tok_vols is not None else None
             b_mut = is_buy.copy()
             arb_mut = is_arb.copy()
             p_mut[future_mask] *= 1000.0
             v_mut[future_mask] *= 500.0
+            if tv_mut is not None:
+                tv_mut[future_mask] *= 500.0
             b_mut[future_mask] = ~b_mut[future_mask]
             arb_mut[future_mask] = ~arb_mut[future_mask]
 
-            mut_bars, _, _, _ = compute_causal_bars_from_swaps(
-                rel_sec, p_mut, v_mut, b_mut, tr_codes, arb_mut,
+            mut_bars = compute_causal_bars_from_swaps(
+                rel_sec,
+                p_mut,
+                v_mut,
+                b_mut,
+                tr_codes,
+                arb_mut,
                 grad_init_price=init_p,
                 num_bars=cfg.data.max_obs_bars,
                 bar_seconds=cfg.data.bar_seconds,
-            )
+                slots=slots_arr,
+                tx_indices=txi_arr,
+                token_vols=tv_mut,
+                is_same_grad_slot=is_ss,
+                grad_sol_amount=grad_sol,
+                grad_mint_amount=grad_mint,
+            )[0]
             diff = float(np.max(np.abs(orig_bars[: b + 1] - mut_bars[: b + 1])))
             max_abs_diff = max(max_abs_diff, diff)
             checks_executed += 1
@@ -165,7 +205,41 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         critical=True,
     )
 
-    # 4. Price Sanity / Anti-Indexer-Corruption Check (catches decimal or broken-DEX glitches!)
+    # 4. Tensor Information Fidelity Check (Zero destructive clipping/saturation & intact sell signal)
+    b_raw = arrays["bars_raw"]
+    b_sc = arrays["bars_scaled"]
+    s_raw = arrays["static_raw"]
+    act_mask = b_raw[:, :, 0] > 0.5
+    cont_sat: dict[str, float] = {}
+    if np.any(act_mask):
+        for j, (name, ftype) in enumerate(zip(BAR_FEATURE_NAMES, BAR_FEATURE_TYPES)):
+            if ftype in ("cont_active", "cont_state"):
+                vals = b_sc[act_mask, j]
+                # Check extreme saturation (|z| >= 7.99 which previously hit 49% under hard clipping!)
+                cont_sat[name] = round(float(np.mean(np.abs(vals) >= 7.99)), 5)
+    max_sat = max(cont_sat.values()) if cont_sat else 0.0
+
+    # Verify `pre_creator_sell_ratio` is NOT broken (was identically 0.0 before trade.is_buy fix!)
+    cr_idx = STATIC_FEATURE_NAMES.index("pre_creator_sell_ratio")
+    cr_nonzero_rate = float(np.mean(s_raw[:, cr_idx] > 0.0))
+
+    report.add_check(
+        name="tensor_fidelity_and_zero_saturation",
+        passed=(max_sat <= cfg.audit.max_allowed_feature_saturation and cr_nonzero_rate > 0.01),
+        message=(
+            f"Max active-bar continuous saturation (|z|>=8): {max_sat:.2%} "
+            f"(limit <= {cfg.audit.max_allowed_feature_saturation:.1%}); "
+            f"pre_creator_sell_ratio nonzero rate={cr_nonzero_rate:.2%}."
+        ),
+        metrics={
+            "max_active_bar_saturation": max_sat,
+            "pre_creator_sell_nonzero_rate": round(cr_nonzero_rate, 5),
+            "per_feature_saturation": cont_sat,
+        },
+        critical=True,
+    )
+
+    # 5. Price Sanity / Anti-Indexer-Corruption Check
     max_gross_ret = float(decisions["gross_simple_ret"].max()) if decisions.height > 0 else 0.0
     p99_gross_ret = float(decisions["gross_simple_ret"].quantile(0.99)) if decisions.height > 0 else 0.0
     price_sane = max_gross_ret < 500.0
@@ -174,7 +248,7 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         passed=price_sane,
         message=(
             f"30m gross simple return bounds: p99={p99_gross_ret:+.4f}, max={max_gross_ret:+.4f} "
-            "(hard threshold < 500x to catch indexer decimal corruption)."
+            "(hard threshold < 500x)."
         ),
         metrics={
             "p99_gross_simple_ret": round(p99_gross_ret, 5),
@@ -183,24 +257,31 @@ def run_stage2_causality_audit(cfg: ExperimentConfig) -> AuditReport:
         critical=True,
     )
 
-    # 5. Anti-Survivorship Bias Transparency Check (report rug rate & illiquid exits)
+    # 6. Anti-Survivorship & Zero-Selection-Bias Transparency Check
     rug_rate = float(decisions["is_rug"].mean())
+    live_entry_rate = (
+        float(decisions["entry_has_live_swap"].mean())
+        if "entry_has_live_swap" in decisions.columns
+        else 1.0
+    )
     live_exit_rate = float(decisions["exit_has_live_swap"].mean())
     med_gross_ret = float(decisions["gross_simple_ret"].median())
     report.add_check(
         name="anti_survivorship_distribution_sanity",
         passed=(decisions.height > 0),
         message=(
-            f"Decisions={decisions.height:,} | live_exit_rate={live_exit_rate:.2%} | "
-            f"rug_rate={rug_rate:.2%} | median_gross_ret={med_gross_ret:+.4f}."
+            f"Decisions={decisions.height:,} | live_entry={live_entry_rate:.2%} | "
+            f"live_exit={live_exit_rate:.2%} | rug_rate={rug_rate:.2%} | median_gross_ret={med_gross_ret:+.4f}."
         ),
         metrics={
             "total_decisions": decisions.height,
+            "live_entry_rate": round(live_entry_rate, 5),
+            "amm_fallback_entry_rate": round(1.0 - live_entry_rate, 5),
             "live_exit_rate": round(live_exit_rate, 5),
             "illiquid_exit_rate": round(1.0 - live_exit_rate, 5),
             "rug_rate": round(rug_rate, 5),
             "median_gross_simple_ret": round(med_gross_ret, 5),
-            "mean_gross_log_ret": round(float(decisions["gross_log_ret"].mean()), 5),
+            "mean_gross_simple_ret": round(float(decisions["gross_simple_ret"].mean()), 5),
         },
         critical=False,
     )

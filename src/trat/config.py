@@ -36,6 +36,16 @@ class DataConfig(BaseModel):
     execution_window_seconds: int = Field(60, ge=10)
     min_cum_sol_volume: float = Field(5.0, ge=0.0)
     min_cum_swaps: int = Field(10, ge=1)
+    min_recent_5m_swaps: int = Field(
+        1,
+        ge=0,
+        description="Strictly causal past-5m activity filter (replaces non-causal future e_mask drop).",
+    )
+    min_swap_sol_vol: float = Field(
+        0.005,
+        ge=1e-6,
+        description="Anti-dust filter removing ping/spam swaps below this SOL size.",
+    )
     max_tokens_per_run: int | None = None
     shard_slice_start: int = Field(1, ge=0)
     shard_slice_end: int | None = None
@@ -54,7 +64,12 @@ class DataConfig(BaseModel):
         if self.max_obs_bars <= self.min_obs_bars:
             raise ValueError("max_obs_bars must be strictly greater than min_obs_bars")
         min_required_embargo = int(
-            ((self.max_obs_bars + self.horizon_bars) * self.bar_seconds + self.execution_delay_seconds + self.execution_window_seconds) // 60
+            (
+                (self.max_obs_bars + self.horizon_bars) * self.bar_seconds
+                + self.execution_delay_seconds
+                + self.execution_window_seconds
+            )
+            // 60
         ) + 1
         if self.embargo_minutes < min_required_embargo:
             raise ValueError(
@@ -69,10 +84,13 @@ class ModelConfig(BaseModel):
     n_heads: int = Field(4, ge=1)
     n_layers: int = Field(4, ge=1)
     d_ff: int = Field(384, ge=64)
-    dropout: float = Field(0.15, ge=0.0, lt=0.8)
+    dropout: float = Field(0.20, ge=0.0, lt=0.8)
+    drop_path: float = Field(0.05, ge=0.0, lt=0.5)
     anomaly_latent_dim: int = Field(32, ge=8)
     use_rope: bool = True
+    use_qk_norm: bool = True
     use_anomaly_gating: bool = True
+    student_t_df: float = Field(4.0, ge=2.1, le=30.0)
 
     @model_validator(mode="after")
     def _validate_heads(self) -> ModelConfig:
@@ -84,29 +102,47 @@ class ModelConfig(BaseModel):
 
 
 class LossConfig(BaseModel):
-    w_anomaly_nll: float = Field(0.35, ge=0.0)
-    w_return_huber: float = Field(1.00, ge=0.0)
-    w_win_bce: float = Field(0.50, ge=0.0)
-    w_rug_bce: float = Field(0.50, ge=0.0)
-    huber_delta: float = Field(0.25, gt=0.0)
-    return_clip_train_only: float = Field(2.0, gt=0.1)
+    w_anomaly_nll: float = Field(0.20, ge=0.0)
+    w_return_ev: float = Field(1.00, ge=0.0)
+    w_quantile: float = Field(0.50, ge=0.0)
+    w_win_bce: float = Field(0.40, ge=0.0)
+    w_rug_bce: float = Field(0.60, ge=0.0)
+    ev_huber_delta: float = Field(1.0, gt=0.0, description="Wide delta so -100% rugs retain full gradient.")
+    downside_error_weight: float = Field(
+        1.5,
+        ge=1.0,
+        description="Extra penalty when model over-predicts return on losing/rug trades.",
+    )
+    return_clip_upper_train_only: float = Field(
+        3.0,
+        gt=0.5,
+        description="Winsorize extreme upside simple returns on train only (never clip -1.0 downside!).",
+    )
+    use_rug_pos_weight: bool = True
 
 
 class TrainingConfig(BaseModel):
     device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     precision: Literal["fp32", "bf16", "fp16"] = "fp32"
-    epochs: int = Field(20, ge=1)
-    batch_size: int = Field(64, ge=4)
+    pretrain_epochs: int = Field(10, ge=0, description="Phase A self-supervised pre-training epochs.")
+    pretrain_lr: float = Field(5e-4, gt=0.0)
+    epochs: int = Field(25, ge=1, description="Phase B supervised fine-tuning epochs.")
+    backbone_lr_mult: float = Field(0.35, gt=0.0, le=1.0)
+    batch_size: int = Field(64, ge=4, description="Tokens per batch (each token carries all its bars & decisions).")
     grad_accum_steps: int = Field(1, ge=1)
     lr: float = Field(3e-4, gt=0.0)
-    weight_decay: float = Field(1e-2, ge=0.0)
+    weight_decay: float = Field(2.0e-2, ge=0.0)
     grad_clip_norm: float = Field(1.0, gt=0.0)
     warmup_ratio: float = Field(0.10, ge=0.0, lt=0.5)
     early_stopping_patience: int = Field(6, ge=1)
+    ema_decay: float = Field(0.995, ge=0.0, lt=1.0)
+    use_torch_compile: bool = False
+    gpu_resident_data: bool = True
     num_workers: int = Field(0, ge=0)
     checkpoint_dir: str = "experiments/base"
     backup_checkpoint_dir: str | None = None
     checkpoint_every_epochs: int = Field(1, ge=1)
+    backup_every_epochs: int = Field(5, ge=1)
     snapshot_every_epochs: int = Field(5, ge=1)
     keep_last_k_snapshots: int = Field(3, ge=1)
     resume_from: str | None = "auto"  # "auto" | explicit .pt path | null
@@ -124,9 +160,15 @@ class BacktestConfig(BaseModel):
     impact_coeff_bps: float = Field(120.0, ge=0.0)
     priority_fee_sol_roundtrip: float = Field(0.002, ge=0.0)
     max_concurrent_positions: int = Field(5, ge=1)
-    min_expected_net_return: float = 0.015
-    max_rug_prob: float = Field(0.35, gt=0.0, le=1.0)
+    min_expected_net_return: float = 0.02
+    max_rug_prob: float = Field(0.25, gt=0.0, le=1.0)
     min_anomaly_zscore: float = -999.0
+    max_pool_token_drain_ratio: float = Field(
+        0.80,
+        gt=0.0,
+        le=1.0,
+        description="Causal anti-rug-farm guard: skip pools where >=80% of LP tokens were already sniped.",
+    )
     max_trades_per_hour: int = Field(6, ge=1, le=20)
 
     @model_validator(mode="after")
@@ -143,6 +185,7 @@ class AuditConfig(BaseModel):
     strict_mode: bool = True
     causality_sample_tokens: int = Field(25, ge=5)
     placebo_permutations: int = Field(200, ge=50)
+    max_allowed_feature_saturation: float = Field(0.05, gt=0.0, le=1.0)
 
 
 class ExperimentConfig(BaseModel):

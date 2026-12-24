@@ -1,12 +1,11 @@
-# MacBook Air M3 (16 GB RAM, fanless) thermal-safe medium/full local training profile.
-# Uses chunked low-RAM ETL (< 2.5 GB peak) + MPS cache clearing + 3s inter-epoch cooldown
-# + atomic resumable checkpoints after every epoch so you can pause/resume anytime.
+# MacBook Air M3 (16 GB RAM, fanless) thermal-safe full local training profile.
+# Token-level SDPA + GPU-resident batches give >10x speedup on M3 MPS while staying well under 16 GB RAM.
 extends: "base.yaml"
 experiment_name: "local_m3_full"
 
 data:
   shard_slice_start: 1
-  shard_slice_end: null           # Full 66k graduated tokens (processed in low-RAM chunks!)
+  shard_slice_end: null           # Full 66k graduated tokens (processed in low-RAM chunks)
   max_tokens_per_run: null
   processed_dir: "data/processed/full_v2"
   embargo_minutes: 180
@@ -16,23 +15,28 @@ model:
   n_heads: 4
   n_layers: 4
   d_ff: 384
-  dropout: 0.15
+  dropout: 0.20
+  drop_path: 0.05
 
 training:
   device: "auto"                  # Apple Silicon MPS
   precision: "fp32"
-  epochs: 20
-  batch_size: 64
-  grad_accum_steps: 2             # Effective batch 128 with low unified-memory footprint
+  pretrain_epochs: 15
+  pretrain_lr: 5.0e-4
+  epochs: 25
+  batch_size: 128                 # Tokens per batch (~800 decisions/step in 1 causal pass!)
+  grad_accum_steps: 1
   lr: 3.0e-4
-  early_stopping_patience: 5
+  early_stopping_patience: 6
+  use_torch_compile: false
+  gpu_resident_data: true
   checkpoint_dir: "experiments/local_m3_full"
   checkpoint_every_epochs: 1
-  snapshot_every_epochs: 4
+  snapshot_every_epochs: 5
   keep_last_k_snapshots: 3
   resume_from: "auto"
   mps_empty_cache_every_epoch: true
-  epoch_cooldown_seconds: 3.0     # Thermal breathing room for fanless MacBook Air M3
+  epoch_cooldown_seconds: 1.5     # Thermal breathing room for fanless MacBook Air M3
 
 audit:
   reports_dir: "audits/reports/local_m3_full"

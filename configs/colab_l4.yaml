@@ -1,15 +1,15 @@
 # Google Colab NVIDIA L4 (24 GB VRAM) training profile.
+# Uses FlashAttention/SDPA + BF16 + TF32 + torch.compile + fused AdamW + GPU-resident token batches.
 extends: "base.yaml"
 experiment_name: "colab_l4"
 
 provenance:
-  # On Colab, mount Google Drive or uploaded processed shards and symlink to data/raw/Pumpfun_v2_dataset
   raw_dataset_link: "data/raw/Pumpfun_v2_dataset"
-  require_symlink: false          # Colab Drive mounts may be direct directories
+  require_symlink: false
 
 data:
   shard_slice_start: 1
-  shard_slice_end: null           # Full dataset
+  shard_slice_end: null           # Full dataset (~66k graduated tokens)
   max_tokens_per_run: null
   processed_dir: "data/processed/full_v2"
   embargo_minutes: 180
@@ -17,22 +17,30 @@ data:
 model:
   d_model: 192
   n_heads: 6
-  n_layers: 6
-  d_ff: 576
-  dropout: 0.15
+  n_layers: 5
+  d_ff: 512
+  dropout: 0.22
+  drop_path: 0.08
 
 training:
   device: "cuda"
   precision: "bf16"
+  pretrain_epochs: 25
+  pretrain_lr: 5.0e-4
   epochs: 35
-  batch_size: 256
+  backbone_lr_mult: 0.35
+  batch_size: 256                 # 256 tokens/batch (~1,500+ decisions per causal pass!)
   grad_accum_steps: 1
   lr: 3.0e-4
-  num_workers: 4
+  weight_decay: 3.0e-2
   early_stopping_patience: 7
+  ema_decay: 0.995
+  use_torch_compile: true
+  gpu_resident_data: true
   checkpoint_dir: "experiments/colab_l4"
   backup_checkpoint_dir: "/content/drive/MyDrive/TraT_workspace/checkpoints/colab_l4"
   checkpoint_every_epochs: 1
+  backup_every_epochs: 5
   snapshot_every_epochs: 5
   keep_last_k_snapshots: 3
   resume_from: "auto"

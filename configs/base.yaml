@@ -9,18 +9,20 @@ provenance:
   allow_external_paths: false
 
 data:
-  # Canonical post-migration bar construction (strictly non-HFT)
+  # Canonical post-migration bar construction (strictly non-HFT, zero selection bias)
   bar_seconds: 60                 # 1-minute bars (never ticks/sub-second HFT)
   min_obs_bars: 5                 # Earliest decision >= t_grad + 5 minutes
   max_obs_bars: 45                # Sequence length up to 45 minutes post-migration
   decision_stride_bars: 5         # Evaluate non-HFT entry every 5 minutes
   horizon_bars: 30                # 30-minute forward holding horizon (non-HFT)
   execution_delay_seconds: 15     # Strict 15s latency after bar close before fill
-  execution_window_seconds: 60    # Realistic fill window [t_dec + 15s, t_dec + 75s]
+  execution_window_seconds: 60    # Realistic fill window [t_dec + 15s, t_dec + 75s] (AMM fallback if empty)
   min_cum_sol_volume: 5.0         # Causal past-only liquidity filter (>= 5 SOL traded post-mig)
   min_cum_swaps: 10               # Causal past-only activity filter
+  min_recent_5m_swaps: 1          # Causal past-5m liveness filter (never peeks at future!)
+  min_swap_sol_vol: 0.005         # Anti-dust filter removing ping/spam swaps < 0.005 SOL
   max_tokens_per_run: null        # Overridden in local_m3_dev.yaml
-  shard_slice_start: 1            # Skip shard 0 which is subsumed by shard 1 (verified by Stage 0 audit)
+  shard_slice_start: 1            # Skip shard 0 (subsumed by shard 1); other subsumed shards auto-skipped
   shard_slice_end: null           # null = all non-subsumed shards
   processed_dir: "data/processed/base"
   # Temporal split ratios (chronological by grad_block_time, token-level)
@@ -35,34 +37,47 @@ model:
   n_heads: 4
   n_layers: 4
   d_ff: 384
-  dropout: 0.15
+  dropout: 0.20
+  drop_path: 0.05
   anomaly_latent_dim: 32
   use_rope: true
+  use_qk_norm: true
   use_anomaly_gating: true
+  student_t_df: 4.0               # Heavy-tailed Student-t predictive anomaly distribution
 
 loss:
-  w_anomaly_nll: 0.35
-  w_return_huber: 1.00
-  w_win_bce: 0.50
-  w_rug_bce: 0.50
-  huber_delta: 0.25
-  return_clip_train_only: 2.0     # Winsorize training targets only; NEVER clip evaluation returns
+  w_anomaly_nll: 0.20             # Auxiliary self-supervised regularizer during Phase B
+  w_return_ev: 1.00               # Risk-aware asymmetric Huber on net SIMPLE return
+  w_quantile: 0.50                # Pinball loss for (q10, q50, q90) tail distribution
+  w_win_bce: 0.40
+  w_rug_bce: 0.60
+  ev_huber_delta: 1.0             # Wide delta so -100% rug losses keep full gradient!
+  downside_error_weight: 1.5      # Extra penalty for false optimism on losing/rug trades
+  return_clip_upper_train_only: 3.0  # Winsorize upside outliers on train only; NEVER clip -1.0 downside
+  use_rug_pos_weight: true
 
 training:
   device: "auto"                  # auto -> cuda > mps > cpu
   precision: "fp32"               # fp32 on M3 MPS/CPU, bf16 on Colab L4/A100
-  epochs: 20
-  batch_size: 64
+  pretrain_epochs: 12             # Phase A: self-supervised Student-t + activity pre-training on 100% Train tokens
+  pretrain_lr: 5.0e-4
+  epochs: 25                      # Phase B: risk-aware supervised fine-tuning (early stopping on val_supervised_loss)
+  backbone_lr_mult: 0.35          # Differential LR preserving pre-trained representations
+  batch_size: 64                  # Tokens per batch (each token evaluates all bars & decisions in 1 causal pass!)
   grad_accum_steps: 1
   lr: 3.0e-4
-  weight_decay: 1.0e-2
+  weight_decay: 2.0e-2            # Applied ONLY to 2D+ weight matrices (zero decay on RMSNorm/biases)
   grad_clip_norm: 1.0
   warmup_ratio: 0.10
   early_stopping_patience: 6
+  ema_decay: 0.995
+  use_torch_compile: false        # Enabled on Colab L4/A100 CUDA
+  gpu_resident_data: true         # Keeps compact tensors (~300 MB full_v2) directly on GPU/MPS
   num_workers: 0
   checkpoint_dir: "experiments/base"
   backup_checkpoint_dir: null
   checkpoint_every_epochs: 1
+  backup_every_epochs: 5
   snapshot_every_epochs: 5
   keep_last_k_snapshots: 3
   resume_from: "auto"
@@ -79,9 +94,10 @@ backtest:
   impact_coeff_bps: 120.0         # Additional impact proportional to trade_size_sol / bar_sol_vol
   priority_fee_sol_roundtrip: 0.002
   max_concurrent_positions: 5
-  min_expected_net_return: 0.015  # Entry threshold (tuned ONLY on validation)
-  max_rug_prob: 0.35
-  min_anomaly_zscore: -999.0      # Can be calibrated on validation to filter/target anomalies
+  min_expected_net_return: 0.02   # Entry threshold (calibrated ONLY on validation)
+  max_rug_prob: 0.25
+  min_anomaly_zscore: -999.0      # Calibrated on validation using TRAIN anomaly stats
+  max_pool_token_drain_ratio: 0.80  # Causal anti-cornered rug-farm filter (<= 80% LP sniped)
   max_trades_per_hour: 6          # Hard non-HFT turnover ceiling
 
 audit:
@@ -89,3 +105,4 @@ audit:
   strict_mode: true               # Any failed hard check raises AuditGateError
   causality_sample_tokens: 25
   placebo_permutations: 200
+  max_allowed_feature_saturation: 0.05

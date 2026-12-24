@@ -1,7 +1,7 @@
 # Audit Report — stage1_dataset_splits: Temporal Split Integrity, Purge/Embargo & Zero-Leakage Audit
 
 - **Experiment**: `local_m3_dev`
-- **Timestamp (UTC)**: `2026-12-24T15:07:04.772340+00:00`
+- **Timestamp (UTC)**: `2026-12-24T15:42:58.084206+00:00`
 - **Overall Gate Status**: **PASS**
 - **Checks**: `{'PASS': 5, 'WARN': 0, 'FAIL': 0}`
 

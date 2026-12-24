@@ -1,4 +1,4 @@
-"""Streaming, chunked low-RAM Polars ETL pipeline with live ETA, throughput & RAM telemetry."""
+"""Streaming, chunked low-RAM Polars ETL pipeline with zero selection bias & ledger ordering."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import polars as pl
 import pyarrow.parquet as pq
 from tqdm.auto import tqdm
 
+from trat.audit.stage0_raw import detect_subsumed_shards
 from trat.config import ExperimentConfig
 from trat.data.features import (
     BAR_FEATURE_NAMES,
@@ -94,6 +95,9 @@ def compute_decision_labels_for_token(
     bar_close_prices: np.ndarray,
     bar_sol_volumes: np.ndarray,
     cum_swaps: np.ndarray,
+    bar_swaps: np.ndarray,
+    est_pool_sol_reserves: np.ndarray,
+    pool_token_drain_ratios: np.ndarray,
     decision_bars: list[int],
     bar_seconds: int,
     horizon_bars: int,
@@ -101,12 +105,25 @@ def compute_decision_labels_for_token(
     execution_window_seconds: int,
     min_cum_sol_volume: float,
     min_cum_swaps: int,
+    min_recent_5m_swaps: int,
     rug_drawdown_threshold: float,
 ) -> list[dict[str, Any]]:
-    """Compute strictly post-decision, delay-buffered execution prices and forward labels."""
+    """Compute strictly post-decision, delay-buffered execution prices & forward labels.
+
+    ZERO SELECTION BIAS GUARANTEE:
+      - Eligibility at decision_bar `b` depends EXCLUSIVELY on causal past state <= t_dec:
+            past_cum_vol >= min_cum_sol_volume
+            AND past_cum_swaps >= min_cum_swaps
+            AND recent_5m_swaps (bars b-4..b) >= min_recent_5m_swaps
+      - We NEVER drop a decision if no external swap occurs in the future window
+        [t_dec + delay, t_dec + delay + exec_window]. On an AMM (PumpSwap), our buy still
+        executes at `entry_start` against the last observed AMM price with `entry_has_live_swap=False`
+        so downstream backtests apply realistic AMM impact + illiquidity penalties!
+    """
     records: list[dict[str, Any]] = []
     cum_vol_bars = np.cumsum(bar_sol_volumes)
     horizon_sec = float(horizon_bars * bar_seconds)
+    recent_window_bars = max(1, int(round(300.0 / float(bar_seconds))))
 
     for b in decision_bars:
         t_dec = float((b + 1) * bar_seconds)
@@ -115,22 +132,39 @@ def compute_decision_labels_for_token(
         exit_start = entry_start + horizon_sec
         exit_end = exit_start + float(execution_window_seconds)
 
+        # Strictly causal eligibility checks (ONLY information <= t_dec!)
         past_cum_vol = float(cum_vol_bars[b])
         past_cum_sw = int(cum_swaps[b])
-        if past_cum_vol < min_cum_sol_volume or past_cum_sw < min_cum_swaps:
+        recent_sw = int(np.sum(bar_swaps[max(0, b - recent_window_bars + 1) : b + 1]))
+        if (
+            past_cum_vol < min_cum_sol_volume
+            or past_cum_sw < min_cum_swaps
+            or recent_sw < min_recent_5m_swaps
+        ):
             continue
 
+        # Entry fill price in [entry_start, entry_end], or AMM fallback if no external swap occurs
         e_mask = (rel_times_sec >= entry_start) & (rel_times_sec <= entry_end)
-        if not np.any(e_mask):
-            continue
+        if np.any(e_mask):
+            e_prices = prices[e_mask]
+            e_vols = sol_vols[e_mask]
+            e_times = rel_times_sec[e_mask]
+            entry_sol_vol = float(np.sum(e_vols))
+            entry_price = float(np.sum(e_prices * e_vols) / max(entry_sol_vol, 1e-12))
+            entry_fill_rel_sec = float(e_times[0])
+            entry_has_live_swap = True
+        else:
+            # AMM fallback: order hits pool at `entry_start` at last observed pool price <= entry_start
+            before_entry = (rel_times_sec > 0.0) & (rel_times_sec < entry_start)
+            if np.any(before_entry):
+                entry_price = float(prices[int(np.where(before_entry)[0][-1])])
+            else:
+                entry_price = float(bar_close_prices[b])
+            entry_sol_vol = 0.0
+            entry_fill_rel_sec = entry_start
+            entry_has_live_swap = False
 
-        e_prices = prices[e_mask]
-        e_vols = sol_vols[e_mask]
-        e_times = rel_times_sec[e_mask]
-        entry_sol_vol = float(np.sum(e_vols))
-        entry_price = float(np.sum(e_prices * e_vols) / max(entry_sol_vol, 1e-12))
-        entry_fill_rel_sec = float(e_times[0])
-
+        # Exit fill price in [exit_start, exit_end], with conservative haircut when illiquid/rugged
         x_mask = (rel_times_sec >= exit_start) & (rel_times_sec <= exit_end)
         if np.any(x_mask):
             x_prices = prices[x_mask]
@@ -167,7 +201,11 @@ def compute_decision_labels_for_token(
 
         gross_simple_ret = (exit_price - entry_price) / max(entry_price, 1e-12)
         gross_log_ret = math.log(max(exit_price, 1e-12) / max(entry_price, 1e-12))
-        is_rug = 1.0 if (mae <= rug_drawdown_threshold or (not exit_has_live_swap and exit_stale_sec > 900.0)) else 0.0
+        is_rug = (
+            1.0
+            if (mae <= rug_drawdown_threshold or (not exit_has_live_swap and exit_stale_sec > 900.0))
+            else 0.0
+        )
 
         records.append(
             {
@@ -180,10 +218,14 @@ def compute_decision_labels_for_token(
                 "exit_price": exit_price,
                 "entry_window_sol_vol": entry_sol_vol,
                 "exit_window_sol_vol": exit_sol_vol,
-                "past_cum_sol_vol": past_cum_vol,
-                "past_cum_swaps": past_cum_sw,
+                "entry_has_live_swap": entry_has_live_swap,
                 "exit_has_live_swap": exit_has_live_swap,
                 "exit_stale_sec": exit_stale_sec,
+                "past_cum_sol_vol": past_cum_vol,
+                "past_cum_swaps": past_cum_sw,
+                "recent_5m_swaps": recent_sw,
+                "est_pool_sol_reserve": float(est_pool_sol_reserves[b]),
+                "pool_token_drain_ratio": float(pool_token_drain_ratios[b]),
                 "gross_simple_ret": gross_simple_ret,
                 "gross_log_ret": gross_log_ret,
                 "mae": mae,
@@ -211,18 +253,20 @@ def build_post_migration_dataset(
     trade_shards_all = discover_table_shards("trade", receipt)
     txmeta_shards_all = discover_table_shards("txmeta", receipt)
 
+    # Automatically skip subsumed swap shards (e.g. shard 0 and shard 14) to save I/O & prevent dupes
+    subsumed_swap_idx = {item["subsumed_idx"] for item in detect_subsumed_shards(swap_shards_all)}
     start_i = cfg.data.shard_slice_start
     end_i = cfg.data.shard_slice_end
-    swap_shards = swap_shards_all[start_i:end_i]
+    raw_slice = list(enumerate(swap_shards_all))[start_i:end_i]
+    swap_shards = [p for idx, p in raw_slice if idx not in subsumed_swap_idx]
     if not swap_shards:
-        raise ValueError(f"Empty swap shard slice [{start_i}:{end_i}]")
+        raise ValueError(f"Empty swap shard slice [{start_i}:{end_i}] after skipping subsumed shards.")
 
     print(
-        f"[ETL] Indexing Parquet footers across {len(swap_shards)} swap, "
+        f"[ETL] Indexing Parquet footers across {len(swap_shards)} swap (skipped subsumed {sorted(subsumed_swap_idx)}), "
         f"{len(trade_shards_all)} trade, {len(txmeta_shards_all)} txmeta shards..."
     )
     swap_bounds = [(p, *_shard_time_bounds(p)) for p in swap_shards]
-    create_bounds = [(p, *_shard_time_bounds(p)) for p in create_shards_all]
     trade_bounds = [(p, *_shard_time_bounds(p)) for p in trade_shards_all]
     txmeta_bounds = [(p, *_shard_time_bounds(p)) for p in txmeta_shards_all]
 
@@ -243,7 +287,7 @@ def build_post_migration_dataset(
         grad_df.filter(
             (pl.col("block_time") >= swap_t_min) & (pl.col("block_time") <= grad_t_max_allowed)
         )
-        .sort(["block_time", "slot", "mint"])
+        .sort(["block_time", "slot", "tx_index", "mint"])
     )
 
     if cfg.data.max_tokens_per_run is not None and grad_df.height > cfg.data.max_tokens_per_run:
@@ -263,6 +307,49 @@ def build_post_migration_dataset(
         embargo_minutes=cfg.data.embargo_minutes,
     )
     grad_df = grad_df.with_columns(pl.Series("split", split_labels.tolist()))
+
+    # 2b. Pre-index lightweight `create` records ONCE across all shards (eliminates 72h truncation!)
+    all_target_mints = grad_df["mint"].to_list()
+    create_max_t = grad_df["block_time"].max()
+    create_frames_all: list[pl.DataFrame] = []
+    subsumed_create_idx = {item["subsumed_idx"] for item in detect_subsumed_shards(create_shards_all)}
+    for idx, p in enumerate(create_shards_all):
+        if idx in subsumed_create_idx:
+            continue
+        c_min, _ = _shard_time_bounds(p)
+        if c_min > create_max_t:
+            continue
+        part = scan_create_shard(p, all_target_mints)
+        if part.height > 0:
+            create_frames_all.append(part)
+
+    if create_frames_all:
+        create_all_df = (
+            pl.concat(create_frames_all, how="vertical")
+            .sort(["slot", "block_time"])
+            .unique(subset=["mint"], keep="first")
+            .rename(
+                {
+                    "block_time": "create_block_time",
+                    "slot": "create_slot",
+                    "creator": "create_creator",
+                }
+            )
+        )
+    else:
+        create_all_df = pl.DataFrame(
+            schema={
+                "mint": pl.String,
+                "create_block_time": pl.Datetime("us", "UTC"),
+                "create_slot": pl.Int64,
+                "create_creator": pl.String,
+                "is_mayhem_mode": pl.Boolean,
+                "is_token_2022": pl.Boolean,
+                "creator_neq_signer": pl.Boolean,
+                "token_total_supply": pl.Int64,
+            }
+        )
+    del create_frames_all
 
     num_tokens = grad_df.height
     num_bars = cfg.data.max_obs_bars
@@ -286,7 +373,8 @@ def build_post_migration_dataset(
 
     print(
         f"[ETL] Starting low-RAM chunked build: {num_tokens:,} tokens in {n_chunks} chunk(s) "
-        f"| features: static={NUM_STATIC_FEATURES}, bar={NUM_BAR_FEATURES}"
+        f"| features: static={NUM_STATIC_FEATURES}, bar={NUM_BAR_FEATURES} "
+        f"| min_swap_sol={cfg.data.min_swap_sol_vol}"
     )
 
     pbar = tqdm(
@@ -296,6 +384,8 @@ def build_post_migration_dataset(
         dynamic_ncols=True,
     )
 
+    subsumed_trade_idx = {item["subsumed_idx"] for item in detect_subsumed_shards(trade_shards_all)}
+
     for chunk_i in range(n_chunks):
         c_start = chunk_i * chunk_size_tokens
         c_end = min(num_tokens, c_start + chunk_size_tokens)
@@ -304,64 +394,56 @@ def build_post_migration_dataset(
         c_first_t = chunk_grad["block_time"].min()
         c_last_t = chunk_grad["block_time"].max()
 
-        # 3a. Pre-migration create context for this chunk
-        create_frames: list[pl.DataFrame] = []
-        for p, c_min, c_max in create_bounds:
-            if c_min > c_last_t or c_max < c_first_t - timedelta(hours=72):
-                continue
-            total_bytes_scanned += p.stat().st_size
-            part = scan_create_shard(p, chunk_mints)
-            if part.height > 0:
-                create_frames.append(part)
-        if create_frames:
-            create_df = (
-                pl.concat(create_frames, how="vertical")
-                .sort(["slot", "block_time"])
-                .unique(subset=["mint"], keep="first")
-                .rename({"block_time": "create_block_time", "slot": "create_slot"})
-            )
-        else:
-            create_df = pl.DataFrame(
-                schema={
-                    "mint": pl.String,
-                    "create_block_time": pl.Datetime("us", "UTC"),
-                    "create_slot": pl.Int64,
-                    "creator": pl.String,
-                    "is_mayhem_mode": pl.Boolean,
-                    "is_token_2022": pl.Boolean,
-                    "creator_neq_signer": pl.Boolean,
-                    "token_total_supply": pl.Int64,
-                }
-            )
+        create_df = create_all_df.filter(pl.col("mint").is_in(chunk_mints))
 
-        # 3b. Pre-migration bonding-curve trades strictly <= (grad_block_time, grad_slot) + txmeta MEV/Jito
+        # 3b. Pre-migration bonding-curve trades strictly <= (grad_slot, grad_tx_index) + txmeta
         grad_cut = chunk_grad.select(
             [
                 "mint",
                 pl.col("block_time").alias("grad_block_time"),
                 pl.col("slot").alias("grad_slot"),
+                pl.col("tx_index").alias("grad_tx_index"),
                 pl.col("signature").alias("grad_signature"),
             ]
-        ).join(create_df.select(["mint", "create_block_time"]), on="mint", how="left")
+        ).join(
+            create_df.select(["mint", "create_block_time", "create_slot", "create_creator"]),
+            on="mint",
+            how="left",
+        )
+
+        # Look back dynamically using actual earliest create_block_time in this chunk (capped at 7 days)
+        earliest_create = create_df["create_block_time"].min() if create_df.height > 0 else None
+        trade_lookback_start = (
+            max(earliest_create - timedelta(minutes=5), c_first_t - timedelta(days=7))
+            if earliest_create is not None
+            else c_first_t - timedelta(hours=48)
+        )
 
         trade_frames: list[pl.DataFrame] = []
-        for p, tr_min, tr_max in trade_bounds:
-            if tr_min > c_last_t or tr_max < c_first_t - timedelta(hours=48):
+        for t_idx, (p, tr_min, tr_max) in enumerate(trade_bounds):
+            if t_idx in subsumed_trade_idx:
+                continue
+            if tr_min > c_last_t or tr_max < trade_lookback_start:
                 continue
             total_bytes_scanned += p.stat().st_size
             part = scan_trade_shard(p, chunk_mints)
             if part.height > 0:
                 trade_frames.append(part)
 
-        # Fetch txmeta strictly for pre-migration trade + graduation signatures in this chunk
         if trade_frames:
             trades_chunk = (
                 pl.concat(trade_frames, how="vertical")
-                .unique(subset=["signature", "mint", "sol_amount", "token_amount"])
+                .unique(subset=["signature", "tx_index", "mint", "sol_amount", "token_amount"])
                 .join(grad_cut, on="mint", how="inner")
                 .filter(
-                    (pl.col("block_time") <= pl.col("grad_block_time"))
-                    & (pl.col("slot") <= pl.col("grad_slot"))
+                    (pl.col("slot") < pl.col("grad_slot"))
+                    | (
+                        (pl.col("slot") == pl.col("grad_slot"))
+                        & (
+                            pl.col("grad_tx_index").is_null()
+                            | (pl.col("tx_index") <= pl.col("grad_tx_index"))
+                        )
+                    )
                 )
                 .with_columns((pl.col("sol_amount").cast(pl.Float64) / LAMPORTS_PER_SOL).alias("sol_f"))
             )
@@ -376,7 +458,7 @@ def build_post_migration_dataset(
         txm_frames: list[pl.DataFrame] = []
         if needed_tx_sigs:
             for p, tm_min, tm_max in txmeta_bounds:
-                if tm_min > c_last_t + timedelta(minutes=5) or tm_max < c_first_t - timedelta(hours=48):
+                if tm_min > c_last_t + timedelta(minutes=5) or tm_max < trade_lookback_start:
                     continue
                 total_bytes_scanned += p.stat().st_size
                 part = scan_txmeta_shard(p, needed_tx_sigs)
@@ -397,10 +479,13 @@ def build_post_migration_dataset(
             )
         del txm_frames
 
-        # Graduation txmeta (priority fee on the graduation transaction itself)
         grad_txm = (
             chunk_grad.select(["mint", "signature"])
-            .join(txm_df.select(["signature", pl.col("priority_fee").alias("grad_prio_fee")]), on="signature", how="left")
+            .join(
+                txm_df.select(["signature", pl.col("priority_fee").alias("grad_prio_fee")]),
+                on="signature",
+                how="left",
+            )
             .select(["mint", pl.col("grad_prio_fee").fill_null(0)])
         )
 
@@ -413,6 +498,23 @@ def build_post_migration_dataset(
                     pl.col("create_block_time").is_not_null()
                     & ((pl.col("block_time") - pl.col("create_block_time")).dt.total_seconds() <= 30)
                 ).alias("in_first_30s"),
+                (
+                    (pl.col("grad_block_time") - pl.col("block_time")).dt.total_seconds() <= 30
+                ).alias("in_last_30s"),
+                (
+                    pl.col("create_slot").is_not_null()
+                    & (pl.col("slot") == pl.col("create_slot"))
+                ).alias("in_create_slot"),
+                (
+                    (~pl.col("is_buy"))
+                    & (
+                        (pl.col("trade_user") == pl.col("creator"))
+                        | (
+                            pl.col("create_creator").is_not_null()
+                            & (pl.col("trade_user") == pl.col("create_creator"))
+                        )
+                    )
+                ).alias("is_creator_sell"),
             )
             per_trader = trades_enriched.group_by(["mint", "trade_user"]).agg(pl.col("sol_f").sum().alias("u_vol"))
             top_trader = per_trader.group_by("mint").agg(pl.col("u_vol").max().alias("pre_top_trader_sol"))
@@ -423,12 +525,10 @@ def build_post_migration_dataset(
                     pl.col("sol_f").sum().alias("pre_sol_volume"),
                     pl.col("sol_f").filter(pl.col("is_buy")).sum().fill_null(0.0).alias("pre_buy_sol"),
                     pl.col("sol_f").filter(pl.col("in_first_30s")).sum().fill_null(0.0).alias("pre_first_30s_sol"),
+                    pl.col("sol_f").filter(pl.col("in_last_30s")).sum().fill_null(0.0).alias("pre_last_30s_sol"),
+                    pl.col("sol_f").filter(pl.col("in_create_slot")).sum().fill_null(0.0).alias("pre_create_slot_sol"),
                     pl.col("trade_user").n_unique().alias("pre_unique_traders"),
-                    pl.col("sol_f")
-                    .filter((~pl.col("is_buy")) & (pl.col("trade_user") == pl.col("creator")))
-                    .sum()
-                    .fill_null(0.0)
-                    .alias("pre_creator_sell_sol"),
+                    pl.col("sol_f").filter(pl.col("is_creator_sell")).sum().fill_null(0.0).alias("pre_creator_sell_sol"),
                     (pl.col("tip_amount") > 0).mean().fill_null(0.0).alias("pre_jito_tip_rate"),
                     (pl.col("tip_amount").sum() / LAMPORTS_PER_SOL).fill_null(0.0).alias("pre_total_tip_sol"),
                     pl.col("priority_fee").mean().fill_null(0.0).alias("pre_mean_prio_fee"),
@@ -445,6 +545,8 @@ def build_post_migration_dataset(
                     "pre_sol_volume": pl.Float64,
                     "pre_buy_sol": pl.Float64,
                     "pre_first_30s_sol": pl.Float64,
+                    "pre_last_30s_sol": pl.Float64,
+                    "pre_create_slot_sol": pl.Float64,
                     "pre_unique_traders": pl.UInt32,
                     "pre_creator_sell_sol": pl.Float64,
                     "pre_jito_tip_rate": pl.Float64,
@@ -454,32 +556,35 @@ def build_post_migration_dataset(
                     "pre_top_trader_sol": pl.Float64,
                 }
             )
-        del trade_frames, create_frames, trades_chunk, txm_df
+        del trade_frames, trades_chunk, txm_df
 
-        # 3c. Post-migration canonical PumpSwap swaps strictly > (grad_block_time, grad_slot)
+        # 3c. Post-migration canonical PumpSwap swaps strictly > (grad_slot, grad_tx_index)
         chunk_bounds = chunk_grad.select(
             [
                 "mint",
                 pl.col("pool").alias("grad_pool"),
                 pl.col("block_time").alias("grad_block_time"),
                 pl.col("slot").alias("grad_slot"),
+                pl.col("tx_index").alias("grad_tx_index"),
                 (pl.col("block_time") + pl.duration(seconds=total_needed_sec)).alias("max_needed_time"),
             ]
         )
         swap_frames: list[pl.DataFrame] = []
         for p, s_min, s_max in swap_bounds:
-            if s_max < c_first_t or s_min > c_last_t + timedelta(seconds=total_needed_sec):
+            if s_max < c_first_t - timedelta(seconds=10) or s_min > c_last_t + timedelta(seconds=total_needed_sec):
                 continue
             total_bytes_scanned += p.stat().st_size
-            part = scan_post_migration_swaps_shard(p, chunk_bounds)
+            part = scan_post_migration_swaps_shard(
+                p, chunk_bounds, min_swap_sol_vol=cfg.data.min_swap_sol_vol
+            )
             if part.height > 0:
                 swap_frames.append(part)
 
         if swap_frames:
             swaps_chunk = (
                 pl.concat(swap_frames, how="vertical")
-                .unique(subset=["signature", "pool", "mint", "is_buy", "sol_vol", "token_vol"])
-                .sort(["mint", "block_time", "slot", "signature"])
+                .unique(subset=["signature", "tx_index", "pool", "mint", "is_buy", "sol_vol", "token_vol"])
+                .sort(["mint", "slot", "tx_index", "signature"])
             )
             total_swaps_processed += swaps_chunk.height
             swaps_by_mint: dict[str, pl.DataFrame] = {
@@ -494,7 +599,7 @@ def build_post_migration_dataset(
             chunk_grad.join(create_df, on="mint", how="left")
             .join(pre_agg, on="mint", how="left")
             .join(grad_txm, on="mint", how="left")
-            .sort(["block_time", "slot", "mint"])
+            .sort(["block_time", "slot", "tx_index", "mint"])
         )
 
         for local_i, row in enumerate(meta_chunk.iter_rows(named=True)):
@@ -503,6 +608,7 @@ def build_post_migration_dataset(
             pool = row["pool"]
             grad_bt: datetime = row["block_time"]
             grad_slot = int(row["slot"])
+            grad_tx_idx = int(row["tx_index"]) if row["tx_index"] is not None else -1
             split_name = str(row["split"])
 
             grad_sol = float(row["sol_amount"]) / LAMPORTS_PER_SOL
@@ -520,6 +626,8 @@ def build_post_migration_dataset(
             pre_vol = float(row.get("pre_sol_volume") or 0.0)
             pre_buy = float(row.get("pre_buy_sol") or 0.0)
             pre_30s = float(row.get("pre_first_30s_sol") or 0.0)
+            pre_last_30s = float(row.get("pre_last_30s_sol") or 0.0)
+            pre_cslot_sol = float(row.get("pre_create_slot_sol") or 0.0)
             pre_uniq = float(row.get("pre_unique_traders") or 0.0)
             pre_top = float(row.get("pre_top_trader_sol") or 0.0)
             pre_cr_sell = float(row.get("pre_creator_sell_sol") or 0.0)
@@ -544,12 +652,14 @@ def build_post_migration_dataset(
                     pre_buy / (pre_vol + 1e-6),
                     math.log1p(pre_uniq),
                     pre_top / (pre_vol + 1e-6),
-                    pre_cr_sell / (1.0 + pre_vol),
+                    min(pre_cr_sell / (pre_vol + 1e-6), 1.0),
                     math.sin(hour_angle),
                     math.cos(hour_angle),
                     is_tok2022,
                     creator_neq,
-                    pre_30s / (pre_vol + 1e-6),
+                    min(pre_30s / (pre_vol + 1e-6), 1.0),
+                    min(pre_last_30s / (pre_vol + 1e-6), 1.0),
+                    min(pre_cslot_sol / (pre_vol + 1e-6), 1.0),
                     pre_tip_rate,
                     math.log1p(max(pre_tip_sol, 0.0)),
                     math.log1p(max(pre_prio, 0.0)),
@@ -564,10 +674,16 @@ def build_post_migration_dataset(
                 grad_us = int(grad_bt.timestamp() * 1_000_000)
                 bt_us = tok_swaps["block_time"].dt.epoch("us").to_numpy()
                 rel_sec = (bt_us - grad_us).astype(np.float64) / 1_000_000.0
+                slots_arr = tok_swaps["slot"].to_numpy().astype(np.int64)
+                txi_arr = tok_swaps["tx_index"].to_numpy().astype(np.int64)
                 prices = tok_swaps["price_sol"].to_numpy().astype(np.float64)
                 vols = tok_swaps["sol_vol"].to_numpy().astype(np.float64)
+                tok_vols = tok_swaps["token_vol"].to_numpy().astype(np.float64)
                 is_buy_arr = tok_swaps["is_buy"].to_numpy().astype(bool)
-                trader_codes = tok_swaps["trader"].fill_null("unknown").cast(pl.Categorical).to_physical().to_numpy()
+                is_same_slot_arr = tok_swaps["is_same_grad_slot"].to_numpy().astype(bool)
+                trader_codes = (
+                    tok_swaps["trader"].fill_null("unknown").cast(pl.Categorical).to_physical().to_numpy()
+                )
                 is_arb_arr = tok_swaps["is_arb_bot"].to_numpy().astype(bool)
                 n_post_swaps = int(tok_swaps.height)
 
@@ -576,14 +692,26 @@ def build_post_migration_dataset(
                     audit_collected_mints += 1
             else:
                 rel_sec = np.empty(0, dtype=np.float64)
+                slots_arr = np.empty(0, dtype=np.int64)
+                txi_arr = np.empty(0, dtype=np.int64)
                 prices = np.empty(0, dtype=np.float64)
                 vols = np.empty(0, dtype=np.float64)
+                tok_vols = np.empty(0, dtype=np.float64)
                 is_buy_arr = np.empty(0, dtype=bool)
+                is_same_slot_arr = np.empty(0, dtype=bool)
                 trader_codes = np.empty(0, dtype=np.int64)
                 is_arb_arr = np.empty(0, dtype=bool)
                 n_post_swaps = 0
 
-            bar_mat, close_p, bar_vols, cum_sw = compute_causal_bars_from_swaps(
+            (
+                bar_mat,
+                close_p,
+                bar_vols,
+                cum_sw,
+                bar_sw,
+                est_pool_sol,
+                pool_drain,
+            ) = compute_causal_bars_from_swaps(
                 rel_times_sec=rel_sec,
                 prices=prices,
                 sol_vols=vols,
@@ -593,6 +721,12 @@ def build_post_migration_dataset(
                 grad_init_price=init_price,
                 num_bars=num_bars,
                 bar_seconds=cfg.data.bar_seconds,
+                slots=slots_arr,
+                tx_indices=txi_arr,
+                token_vols=tok_vols,
+                is_same_grad_slot=is_same_slot_arr,
+                grad_sol_amount=grad_sol,
+                grad_mint_amount=grad_mint_amt,
             )
             bars_raw[tok_idx] = bar_mat
 
@@ -603,8 +737,10 @@ def build_post_migration_dataset(
                     "pool": pool,
                     "grad_block_time": grad_bt,
                     "grad_slot": grad_slot,
+                    "grad_tx_index": grad_tx_idx,
                     "grad_init_price": init_price,
                     "grad_sol_amount": grad_sol,
+                    "grad_mint_amount": grad_mint_amt,
                     "split": split_name,
                     "post_migration_swaps_in_window": n_post_swaps,
                 }
@@ -613,13 +749,18 @@ def build_post_migration_dataset(
             if split_name == "embargo" or n_post_swaps == 0:
                 continue
 
+            # Effective relative seconds with same-slot jitter normalized cleanly for labels
+            eff_rel_sec = np.where(is_same_slot_arr & (rel_sec <= 0.0), 1e-3, rel_sec)
             decs = compute_decision_labels_for_token(
-                rel_times_sec=rel_sec,
+                rel_times_sec=eff_rel_sec,
                 prices=prices,
                 sol_vols=vols,
                 bar_close_prices=close_p,
                 bar_sol_volumes=bar_vols,
                 cum_swaps=cum_sw,
+                bar_swaps=bar_sw,
+                est_pool_sol_reserves=est_pool_sol,
+                pool_token_drain_ratios=pool_drain,
                 decision_bars=decision_bars,
                 bar_seconds=cfg.data.bar_seconds,
                 horizon_bars=cfg.data.horizon_bars,
@@ -627,6 +768,7 @@ def build_post_migration_dataset(
                 execution_window_seconds=cfg.data.execution_window_seconds,
                 min_cum_sol_volume=cfg.data.min_cum_sol_volume,
                 min_cum_swaps=cfg.data.min_cum_swaps,
+                min_recent_5m_swaps=cfg.data.min_recent_5m_swaps,
                 rug_drawdown_threshold=cfg.data.rug_drawdown_threshold,
             )
             for d in decs:
@@ -651,7 +793,7 @@ def build_post_migration_dataset(
         pbar.set_postfix(
             chunk=f"{chunk_i + 1}/{n_chunks}",
             io=f"{mb_per_s:.0f}MB/s",
-            swaps=f"{total_swaps_processed/1e6:.2f}M",
+            swaps=f"{total_swaps_processed / 1e6:.2f}M",
             ram_peak=f"{rss_gb:.2f}GB",
             eta=_fmt_duration(eta_sec),
         )
@@ -669,7 +811,7 @@ def build_post_migration_dataset(
         f"peak_RAM={_current_peak_rss_gb():.2f} GB"
     )
 
-    # 4. Fit RobustFeatureScaler EXCLUSIVELY on TRAIN tokens (zero val/test leakage!)
+    # 4. Fit zero-saturation typed scaler EXCLUSIVELY on TRAIN tokens (zero val/test leakage!)
     train_mask = split_labels == "train"
     scaler = RobustFeatureScaler.fit(static_raw[train_mask], bars_raw[train_mask])
     static_scaled = scaler.transform_static(static_raw)

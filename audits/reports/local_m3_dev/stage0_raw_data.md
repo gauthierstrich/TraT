@@ -1,7 +1,7 @@
 # Audit Report — stage0_raw_data: Data Provenance, Schema Drift & Raw Integrity Audit
 
 - **Experiment**: `local_m3_dev`
-- **Timestamp (UTC)**: `2026-12-24T15:05:53.581136+00:00`
+- **Timestamp (UTC)**: `2026-12-24T15:41:50.169733+00:00`
 - **Overall Gate Status**: **PASS**
 - **Checks**: `{'PASS': 3, 'WARN': 2, 'FAIL': 0}`
 
@@ -75,18 +75,18 @@
     "graduate_20260816T140236.parquet: {'tx_index': ('int64', 'int32')}"
   ],
   "trade": [
-    "trade_20260815T033655.parquet: {'fee_basis_points': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'tx_index': ('int64', 'int32')}",
-    "trade_20260815T153705.parquet: {'fee_basis_points': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'tx_index': ('int64', 'int32')}",
-    "trade_20260816T020215.parquet: {'fee_basis_points': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'tx_index': ('int64', 'int32')}",
-    "trade_20260816T132734.parquet: {'fee_basis_points': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'tx_index': ('int64', 'int32')}",
-    "trade_20260816T140236.parquet: {'fee_basis_points': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'tx_index': ('int64', 'int32')}"
+    "trade_20260815T033655.parquet: {'tx_index': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'fee_basis_points': ('int64', 'int32')}",
+    "trade_20260815T153705.parquet: {'tx_index': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'fee_basis_points': ('int64', 'int32')}",
+    "trade_20260816T020215.parquet: {'tx_index': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'fee_basis_points': ('int64', 'int32')}",
+    "trade_20260816T132734.parquet: {'tx_index': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'fee_basis_points': ('int64', 'int32')}",
+    "trade_20260816T140236.parquet: {'tx_index': ('int64', 'int32'), 'creator_fee_basis_points': ('int64', 'int32'), 'fee_basis_points': ('int64', 'int32')}"
   ],
   "swap": [
-    "swap_20260815T033655.parquet: {'output_decimals': ('int64', 'int16'), 'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32')}",
-    "swap_20260815T153705.parquet: {'output_decimals': ('int64', 'int16'), 'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32')}",
-    "swap_20260816T020215.parquet: {'output_decimals': ('int64', 'int16'), 'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32')}",
-    "swap_20260816T132734.parquet: {'output_decimals': ('int64', 'int16'), 'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32')}",
-    "swap_20260816T140236.parquet: {'output_decimals': ('int64', 'int16'), 'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32')}"
+    "swap_20260815T033655.parquet: {'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32'), 'output_decimals': ('int64', 'int16')}",
+    "swap_20260815T153705.parquet: {'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32'), 'output_decimals': ('int64', 'int16')}",
+    "swap_20260816T020215.parquet: {'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32'), 'output_decimals': ('int64', 'int16')}",
+    "swap_20260816T132734.parquet: {'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32'), 'output_decimals': ('int64', 'int16')}",
+    "swap_20260816T140236.parquet: {'input_decimals': ('int64', 'int16'), 'tx_index': ('int64', 'int32'), 'output_decimals': ('int64', 'int16')}"
   ]
 }
 ```
