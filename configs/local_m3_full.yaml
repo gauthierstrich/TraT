@@ -1,0 +1,40 @@
+# MacBook Air M3 (16 GB RAM, fanless) thermal-safe medium/full local training profile.
+# Uses chunked low-RAM ETL (< 2.5 GB peak) + MPS cache clearing + 3s inter-epoch cooldown
+# + atomic resumable checkpoints after every epoch so you can pause/resume anytime.
+extends: "base.yaml"
+experiment_name: "local_m3_full"
+
+data:
+  shard_slice_start: 1
+  shard_slice_end: null           # Full 66k graduated tokens (processed in low-RAM chunks!)
+  max_tokens_per_run: null
+  processed_dir: "data/processed/full_v2"
+  embargo_minutes: 180
+
+model:
+  d_model: 128
+  n_heads: 4
+  n_layers: 4
+  d_ff: 384
+  dropout: 0.15
+
+training:
+  device: "auto"                  # Apple Silicon MPS
+  precision: "fp32"
+  epochs: 20
+  batch_size: 64
+  grad_accum_steps: 2             # Effective batch 128 with low unified-memory footprint
+  lr: 3.0e-4
+  early_stopping_patience: 5
+  checkpoint_dir: "experiments/local_m3_full"
+  checkpoint_every_epochs: 1
+  snapshot_every_epochs: 4
+  keep_last_k_snapshots: 3
+  resume_from: "auto"
+  mps_empty_cache_every_epoch: true
+  epoch_cooldown_seconds: 3.0     # Thermal breathing room for fanless MacBook Air M3
+
+audit:
+  reports_dir: "audits/reports/local_m3_full"
+  causality_sample_tokens: 40
+  placebo_permutations: 300

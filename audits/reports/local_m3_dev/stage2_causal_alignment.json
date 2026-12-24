@@ -1,0 +1,81 @@
+{
+  "stage": "stage2_causal_alignment",
+  "title": "Causal Feature Invariance (Future-Perturbation Proof) & Label Alignment Audit",
+  "experiment_name": "local_m3_dev",
+  "created_at_utc": "2026-12-24T14:58:19.305700+00:00",
+  "overall_status": "PASS",
+  "summary_counts": {
+    "PASS": 5,
+    "WARN": 0,
+    "FAIL": 0
+  },
+  "metadata": {},
+  "checks": [
+    {
+      "name": "zero_nan_inf_values",
+      "status": "PASS",
+      "message": "Total non-finite values across tensors and labels: 0.",
+      "metrics": {
+        "static_raw": 0,
+        "bars_raw": 0,
+        "static_scaled": 0,
+        "bars_scaled": 0,
+        "decisions.entry_price": 0,
+        "decisions.exit_price": 0,
+        "decisions.gross_simple_ret": 0,
+        "decisions.gross_log_ret": 0,
+        "decisions.mae": 0,
+        "decisions.is_rug": 0
+      },
+      "critical": true
+    },
+    {
+      "name": "post_migration_and_delay_firewall",
+      "status": "PASS",
+      "message": "Firewall violations across 4,706 decisions: post_mig=0, exec_delay=0, holding=0, causal_liq=0.",
+      "metrics": {
+        "total_decisions": 4706,
+        "viol_post_mig": 0,
+        "viol_exec_delay": 0,
+        "viol_holding_horizon": 0,
+        "viol_causal_liquidity_filter": 0
+      },
+      "critical": true
+    },
+    {
+      "name": "future_perturbation_invariance_proof",
+      "status": "PASS",
+      "message": "Tested 52 (token, bar) cutoffs across 20 real tokens: max |X_orig - X_future_corrupted| = 0.00e+00.",
+      "metrics": {
+        "tokens_tested": 20,
+        "cutoffs_tested": 52,
+        "max_abs_diff": 0.0
+      },
+      "critical": true
+    },
+    {
+      "name": "price_sanity_no_indexer_glitches",
+      "status": "PASS",
+      "message": "30m gross simple return bounds: p99=+2.9476, max=+53.0619 (hard threshold < 500x to catch indexer decimal corruption).",
+      "metrics": {
+        "p99_gross_simple_ret": 2.94761,
+        "max_gross_simple_ret": 53.06194
+      },
+      "critical": true
+    },
+    {
+      "name": "anti_survivorship_distribution_sanity",
+      "status": "PASS",
+      "message": "Decisions=4,706 | live_exit_rate=63.94% | rug_rate=38.53% | median_gross_ret=-0.1746.",
+      "metrics": {
+        "total_decisions": 4706,
+        "live_exit_rate": 0.6394,
+        "illiquid_exit_rate": 0.3606,
+        "rug_rate": 0.38525,
+        "median_gross_simple_ret": -0.17462,
+        "mean_gross_log_ret": -0.96075
+      },
+      "critical": false
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+# Python & env
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Raw external symlink & large derived artifacts
+data/raw/
+data/processed/
+experiments/
+*.pt
+*.ckpt
+*.parquet
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

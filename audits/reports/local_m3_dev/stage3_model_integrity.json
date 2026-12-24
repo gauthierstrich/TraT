@@ -1,0 +1,59 @@
+{
+  "stage": "stage3_model_integrity",
+  "title": "Transformer Attention Causality, Gradient Health & Capacity Audit",
+  "experiment_name": "local_m3_dev",
+  "created_at_utc": "2026-12-24T14:58:19.389459+00:00",
+  "overall_status": "PASS",
+  "summary_counts": {
+    "PASS": 4,
+    "WARN": 0,
+    "FAIL": 0
+  },
+  "metadata": {},
+  "checks": [
+    {
+      "name": "transformer_causal_mask_proof",
+      "status": "PASS",
+      "message": "Injected +50.0 future bar perturbation with unmasked future keys: max output delta at decision_bar = 0.00e+00.",
+      "metrics": {
+        "trainable_parameters": 389035,
+        "max_ret_diff": 0.0,
+        "max_win_diff": 0.0,
+        "max_rug_diff": 0.0,
+        "max_anom_diff": 0.0
+      },
+      "critical": true
+    },
+    {
+      "name": "eval_determinism",
+      "status": "PASS",
+      "message": "Repeated eval forward pass max delta = 0.00e+00.",
+      "metrics": {
+        "eval_max_diff": 0.0
+      },
+      "critical": true
+    },
+    {
+      "name": "gradient_health_check",
+      "status": "PASS",
+      "message": "Global grad norm=4.7660, non_finite_grads=0, disconnected_params=0.",
+      "metrics": {
+        "global_grad_norm": 4.765974,
+        "non_finite_grads": 0,
+        "disconnected_params": 0
+      },
+      "critical": true
+    },
+    {
+      "name": "tiny_batch_overfit_sanity",
+      "status": "PASS",
+      "message": "35-step tiny-batch overfit: loss 1.7854 -> -0.1426 (reduction=108.0%).",
+      "metrics": {
+        "initial_loss": 1.78541,
+        "final_loss": -0.14264,
+        "reduction_ratio": 1.0799
+      },
+      "critical": true
+    }
+  ]
+}

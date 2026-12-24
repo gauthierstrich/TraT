@@ -1,0 +1,45 @@
+# Google Colab NVIDIA L4 (24 GB VRAM) training profile.
+extends: "base.yaml"
+experiment_name: "colab_l4"
+
+provenance:
+  # On Colab, mount Google Drive or uploaded processed shards and symlink to data/raw/Pumpfun_v2_dataset
+  raw_dataset_link: "data/raw/Pumpfun_v2_dataset"
+  require_symlink: false          # Colab Drive mounts may be direct directories
+
+data:
+  shard_slice_start: 1
+  shard_slice_end: null           # Full dataset
+  max_tokens_per_run: null
+  processed_dir: "data/processed/full_v2"
+  embargo_minutes: 180
+
+model:
+  d_model: 192
+  n_heads: 6
+  n_layers: 6
+  d_ff: 576
+  dropout: 0.15
+
+training:
+  device: "cuda"
+  precision: "bf16"
+  epochs: 35
+  batch_size: 256
+  grad_accum_steps: 1
+  lr: 3.0e-4
+  num_workers: 4
+  early_stopping_patience: 7
+  checkpoint_dir: "experiments/colab_l4"
+  backup_checkpoint_dir: "/content/drive/MyDrive/TraT_workspace/checkpoints/colab_l4"
+  checkpoint_every_epochs: 1
+  snapshot_every_epochs: 5
+  keep_last_k_snapshots: 3
+  resume_from: "auto"
+  mps_empty_cache_every_epoch: false
+  epoch_cooldown_seconds: 0.0
+
+audit:
+  reports_dir: "audits/reports/colab_l4"
+  causality_sample_tokens: 50
+  placebo_permutations: 500

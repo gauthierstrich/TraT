@@ -1,0 +1,91 @@
+# Base scientific invariants shared across local M3 dev and Colab L4/A100 training.
+experiment_name: "trat_base"
+seed: 42
+
+provenance:
+  raw_dataset_link: "data/raw/Pumpfun_v2_dataset"
+  expected_dataset_dirname: "Pumpfun_v2_dataset"
+  require_symlink: true
+  allow_external_paths: false
+
+data:
+  # Canonical post-migration bar construction (strictly non-HFT)
+  bar_seconds: 60                 # 1-minute bars (never ticks/sub-second HFT)
+  min_obs_bars: 5                 # Earliest decision >= t_grad + 5 minutes
+  max_obs_bars: 45                # Sequence length up to 45 minutes post-migration
+  decision_stride_bars: 5         # Evaluate non-HFT entry every 5 minutes
+  horizon_bars: 30                # 30-minute forward holding horizon (non-HFT)
+  execution_delay_seconds: 15     # Strict 15s latency after bar close before fill
+  execution_window_seconds: 60    # Realistic fill window [t_dec + 15s, t_dec + 75s]
+  min_cum_sol_volume: 5.0         # Causal past-only liquidity filter (>= 5 SOL traded post-mig)
+  min_cum_swaps: 10               # Causal past-only activity filter
+  max_tokens_per_run: null        # Overridden in local_m3_dev.yaml
+  shard_slice_start: 1            # Skip shard 0 which is subsumed by shard 1 (verified by Stage 0 audit)
+  shard_slice_end: null           # null = all non-subsumed shards
+  processed_dir: "data/processed/base"
+  # Temporal split ratios (chronological by grad_block_time, token-level)
+  train_ratio: 0.65
+  val_ratio: 0.15
+  test_ratio: 0.20
+  embargo_minutes: 120            # >= max_obs_bars + horizon_bars + safety margin (zero label overlap)
+  rug_drawdown_threshold: -0.50   # Auxiliary tail-risk target: >= 50% adverse drop within horizon
+
+model:
+  d_model: 128
+  n_heads: 4
+  n_layers: 4
+  d_ff: 384
+  dropout: 0.15
+  anomaly_latent_dim: 32
+  use_rope: true
+  use_anomaly_gating: true
+
+loss:
+  w_anomaly_nll: 0.35
+  w_return_huber: 1.00
+  w_win_bce: 0.50
+  w_rug_bce: 0.50
+  huber_delta: 0.25
+  return_clip_train_only: 2.0     # Winsorize training targets only; NEVER clip evaluation returns
+
+training:
+  device: "auto"                  # auto -> cuda > mps > cpu
+  precision: "fp32"               # fp32 on M3 MPS/CPU, bf16 on Colab L4/A100
+  epochs: 20
+  batch_size: 64
+  grad_accum_steps: 1
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  warmup_ratio: 0.10
+  early_stopping_patience: 6
+  num_workers: 0
+  checkpoint_dir: "experiments/base"
+  backup_checkpoint_dir: null
+  checkpoint_every_epochs: 1
+  snapshot_every_epochs: 5
+  keep_last_k_snapshots: 3
+  resume_from: "auto"
+  mps_empty_cache_every_epoch: true
+  epoch_cooldown_seconds: 0.0
+
+backtest:
+  long_only: true                 # Spot DEX reality: no synthetic memecoin shorting
+  post_migration_only: true
+  min_holding_minutes: 30
+  trade_size_sol: 0.5
+  base_fee_bps_per_leg: 30.0      # PumpSwap LP + protocol fee
+  base_slippage_bps_per_leg: 35.0 # Baseline market impact
+  impact_coeff_bps: 120.0         # Additional impact proportional to trade_size_sol / bar_sol_vol
+  priority_fee_sol_roundtrip: 0.002
+  max_concurrent_positions: 5
+  min_expected_net_return: 0.015  # Entry threshold (tuned ONLY on validation)
+  max_rug_prob: 0.35
+  min_anomaly_zscore: -999.0      # Can be calibrated on validation to filter/target anomalies
+  max_trades_per_hour: 6          # Hard non-HFT turnover ceiling
+
+audit:
+  reports_dir: "audits/reports"
+  strict_mode: true               # Any failed hard check raises AuditGateError
+  causality_sample_tokens: 25
+  placebo_permutations: 200

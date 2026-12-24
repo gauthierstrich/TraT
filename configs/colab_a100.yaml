@@ -1,0 +1,44 @@
+# Google Colab NVIDIA A100 (40/80 GB VRAM) full-scale training profile.
+extends: "base.yaml"
+experiment_name: "colab_a100"
+
+provenance:
+  raw_dataset_link: "data/raw/Pumpfun_v2_dataset"
+  require_symlink: false
+
+data:
+  shard_slice_start: 1
+  shard_slice_end: null
+  max_tokens_per_run: null
+  processed_dir: "data/processed/full_v2"
+  embargo_minutes: 180
+
+model:
+  d_model: 256
+  n_heads: 8
+  n_layers: 8
+  d_ff: 768
+  dropout: 0.15
+
+training:
+  device: "cuda"
+  precision: "bf16"
+  epochs: 40
+  batch_size: 512
+  grad_accum_steps: 1
+  lr: 2.5e-4
+  num_workers: 6
+  early_stopping_patience: 8
+  checkpoint_dir: "experiments/colab_a100"
+  backup_checkpoint_dir: "/content/drive/MyDrive/TraT_workspace/checkpoints/colab_a100"
+  checkpoint_every_epochs: 1
+  snapshot_every_epochs: 5
+  keep_last_k_snapshots: 3
+  resume_from: "auto"
+  mps_empty_cache_every_epoch: false
+  epoch_cooldown_seconds: 0.0
+
+audit:
+  reports_dir: "audits/reports/colab_a100"
+  causality_sample_tokens: 100
+  placebo_permutations: 1000

@@ -1,0 +1,34 @@
+# MacBook Air M3 (16 GB RAM) local development & verification profile.
+# Uses a small contiguous slice of Pumpfun_v2_dataset (shards 1..5 -> ~3.5 days, ~2,800 graduated tokens)
+# so ETL + all 6 Audit Gates + training + backtest complete in minutes within 16 GB RAM.
+extends: "base.yaml"
+experiment_name: "local_m3_dev"
+
+data:
+  shard_slice_start: 1
+  shard_slice_end: 5              # 4 contiguous ~12h shards (~48h+ post-mig coverage)
+  max_tokens_per_run: 1200        # Cap for fast M3 dev iteration while keeping chronological integrity
+  processed_dir: "data/processed/local_m3_dev"
+  embargo_minutes: 90
+
+model:
+  d_model: 96
+  n_heads: 4
+  n_layers: 3
+  d_ff: 256
+  dropout: 0.15
+
+training:
+  device: "auto"                  # Uses Apple Silicon MPS if available, cleanly falls back to CPU
+  precision: "fp32"
+  epochs: 12
+  batch_size: 64
+  grad_accum_steps: 1
+  lr: 4.0e-4
+  early_stopping_patience: 4
+  checkpoint_dir: "experiments/local_m3_dev"
+
+audit:
+  reports_dir: "audits/reports/local_m3_dev"
+  causality_sample_tokens: 20
+  placebo_permutations: 200
